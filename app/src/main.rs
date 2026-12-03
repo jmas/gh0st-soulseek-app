@@ -95,6 +95,9 @@ struct App {
     username: String,
     password: String,
     mode: Mode,
+    /// A session loss the helper is recovering from, not a login the user
+    /// started. The page keeps the search it had.
+    reconnecting: bool,
     error: String,
     view: View,
     query: TextField,
@@ -121,6 +124,7 @@ impl App {
             username: String::new(),
             password: String::new(),
             mode: Mode::Login,
+            reconnecting: false,
             error: String::new(),
             view: View::Search,
             query: TextField::new(),
@@ -232,6 +236,11 @@ impl App {
             self.form.error(1, "Too long");
             return;
         }
+        if user != self.username {
+            // Results belong to the account they came from.
+            self.clear_results();
+            self.query = TextField::new();
+        }
         self.username = user;
         self.set_password(pass);
         self.connect(cx);
@@ -253,12 +262,9 @@ impl App {
         }
         self.error.clear();
         self.mode = Mode::Connecting;
+        self.reconnecting = false;
         self.view = View::Search;
         self.searching = false;
-        self.results.clear();
-        self.seen.clear();
-        self.found = 0;
-        self.list.select(0);
         let dir = self.download_dir.to_string_lossy().into_owned();
         let told_dir = self.send(&["dir", &proto::esc(&dir)]);
         let told_login = self.send(&[
@@ -279,8 +285,11 @@ impl App {
     fn logout(&mut self, cx: &mut Cx) {
         self.send(&["logout"]);
         self.mode = Mode::Offline;
+        self.reconnecting = false;
         self.searching = false;
         self.clear_downloads();
+        self.clear_results();
+        self.query = TextField::new();
         let _ = cx;
     }
 
@@ -441,36 +450,54 @@ impl App {
                 match what.as_str() {
                     "connecting" => {
                         self.mode = Mode::Connecting;
+                        self.reconnecting = false;
+                    }
+                    "reconnecting" => {
+                        self.mode = Mode::Connecting;
+                        self.reconnecting = true;
+                        self.searching = false;
+                        self.error = detail;
+                        // The old tokens die with the old client. The helper
+                        // queues the wanted files again; new tokens follow.
+                        self.clear_downloads();
                     }
                     "online" => {
+                        let was_reconnecting = self.reconnecting;
+                        self.reconnecting = false;
                         self.mode = Mode::Online;
                         self.error.clear();
-                        self.clear_results();
-                        self.editing = true;
-                        self.view = View::Search;
-                        self.query = TextField::new();
+                        // Keep the results the user had. Only a fresh login
+                        // starts on the search field; a reconnect returns to
+                        // the list it lost.
+                        self.editing = self.results.is_empty();
                         // The form's password copy is no longer needed; its
                         // Drop zeroes the fields.
                         self.form = Form::new();
                         cx.settings().set_str(KEY_USER, &self.username);
-                        let mut keyring = Keyring::connect();
-                        let _ = keyring.store(
-                            "Soulseek login",
-                            &Self::keyring_attrs(&self.username),
-                            self.password.as_bytes(),
-                            true,
-                        );
-                        cx.toast_tone(Tone::Ok, &format!("Signed in as {}", self.username));
+                        if was_reconnecting {
+                            cx.toast_tone(Tone::Ok, "Reconnected");
+                        } else {
+                            let mut keyring = Keyring::connect();
+                            let _ = keyring.store(
+                                "Soulseek login",
+                                &Self::keyring_attrs(&self.username),
+                                self.password.as_bytes(),
+                                true,
+                            );
+                            cx.toast_tone(Tone::Ok, &format!("Signed in as {}", self.username));
+                        }
                     }
                     "offline" => {
-                        let was_connecting = self.mode == Mode::Connecting;
+                        let was_reconnecting = self.reconnecting;
+                        let was_connecting = self.mode == Mode::Connecting && !was_reconnecting;
                         let was_online = self.mode == Mode::Online;
+                        self.reconnecting = false;
                         self.mode = Mode::Offline;
                         self.searching = false;
                         self.clear_downloads();
                         if !detail.is_empty() {
                             self.error = detail.clone();
-                            if was_online && !cx.in_front() {
+                            if (was_online || was_reconnecting) && !cx.in_front() {
                                 cx.post_with(
                                     "session",
                                     "Soulseek disconnected",
@@ -678,7 +705,9 @@ impl Page for App {
         "Search the Soulseek network, queue downloads and follow them here. \
          Searches and transfers run in a helper beside the app, so the screen \
          keeps taking keys while they work and the transfers keep going while \
-         the app is behind another one. A finished download posts a notice."
+         the app is behind another one. If the server drops the session, the \
+         app reconnects and puts the queue back. A finished download posts a \
+         notice."
     }
 
     fn status(&self) -> Option<(&str, Tone)> {
@@ -730,7 +759,14 @@ impl Page for App {
         match self.mode {
             Mode::Login => {}
             Mode::Connecting => {
-                c.add(Command::action(STOP_CONNECT, "Cancel sign-in"));
+                c.add(Command::action(
+                    STOP_CONNECT,
+                    if self.reconnecting {
+                        "Stop reconnecting"
+                    } else {
+                        "Cancel sign-in"
+                    },
+                ));
             }
             Mode::Offline => {
                 c.add(Command::action(CONNECT, "Connect").keys("g"));
@@ -865,6 +901,7 @@ impl Page for App {
             STOP_CONNECT => {
                 self.send(&["cancel_login"]);
                 self.mode = Mode::Offline;
+                self.reconnecting = false;
                 self.error.clear();
             }
             CLEAR_RESULTS => self.clear_results(),
@@ -909,6 +946,7 @@ impl Page for App {
             Mode::Connecting => {
                 self.send(&["cancel_login"]);
                 self.mode = Mode::Offline;
+                self.reconnecting = false;
                 self.error.clear();
                 false
             }
@@ -1052,8 +1090,15 @@ impl Page for App {
                 }
             }
             Mode::Connecting => {
-                ui.note(&format!("Signing in as {}.", self.username));
-                ui.message("loader", "Connecting…");
+                if self.reconnecting {
+                    if !self.error.is_empty() {
+                        ui.note(&self.error);
+                    }
+                    ui.message("loader", "Reconnecting…");
+                } else {
+                    ui.note(&format!("Signing in as {}.", self.username));
+                    ui.message("loader", "Connecting…");
+                }
             }
             Mode::Offline => {
                 ui.note(if self.username.is_empty() {
@@ -1380,12 +1425,48 @@ mod tests {
             self.demo.command(id, step, cx)
         }
         fn key(&mut self, key: Key, cx: &mut Cx) {
-            self.demo.key(key, cx);
+            if key == Key::Char('w') {
+                let _ = self.demo.0.handle(
+                    vec![
+                        "state".into(),
+                        "reconnecting".into(),
+                        "connection dropped; retrying in 2s".into(),
+                    ],
+                    cx,
+                );
+            } else if key == Key::Char('y') {
+                let _ = self
+                    .demo
+                    .0
+                    .handle(vec!["state".into(), "online".into(), "testuser".into()], cx);
+            } else {
+                self.demo.key(key, cx);
+            }
             *self.probe.borrow_mut() = (
                 self.demo.0.query.text().to_string(),
                 self.demo.0.results.len(),
             );
         }
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_search_results() {
+        let mut app = online_search();
+        app.editing = false;
+        app.query.set("ambient");
+        let probe = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0)));
+        let mut d = Driver::new(ProbeDemo {
+            demo: Demo(app),
+            probe: probe.clone(),
+        });
+        d.keys("w");
+        let (text, results) = probe.borrow().clone();
+        assert_eq!(text, "ambient", "reconnecting kept the query");
+        assert_eq!(results, 2, "reconnecting kept the results");
+        d.keys("y");
+        let (text, results) = probe.borrow().clone();
+        assert_eq!(text, "ambient", "online kept the query");
+        assert_eq!(results, 2, "online kept the results");
     }
 
     #[test]
@@ -1412,6 +1493,13 @@ mod tests {
         app
     }
 
+    fn reconnecting_app() -> App {
+        let mut app = connecting_app();
+        app.reconnecting = true;
+        app.error = "connection dropped; retrying in 2s".into();
+        app
+    }
+
     #[test]
     fn the_login_offline_and_connecting_pages_keep_the_design_lint_clean() {
         for (w, h) in [(320, 170), (320, 240)] {
@@ -1426,6 +1514,10 @@ mod tests {
             let mut d = Driver::sized(Demo(connecting_app()), w, h);
             d.keys("wait 100");
             assert!(d.lint().is_empty(), "connecting {w}x{h}: {:?}", d.lint());
+
+            let mut d = Driver::sized(Demo(reconnecting_app()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "reconnecting {w}x{h}: {:?}", d.lint());
         }
     }
 
