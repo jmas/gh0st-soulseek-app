@@ -28,6 +28,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Python syntax
+        run: python3 -m py_compile scripts/*.py
 
   build:
     name: Build the arm64 app and .deb

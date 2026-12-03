@@ -86,24 +86,38 @@ and on demand. It formats, lints, tests, builds the static arm64 binaries and
 uploads the `.deb` as the `cpz-soulseek-arm64-deb` artifact. To build without a
 commit, open **Actions → CI → Run workflow**; the artifact is on the run.
 
-A versioned GitHub Release uses `.github/workflows/release.yml`:
+### A release from a tag
 
-1. Set the same version in three places: the workspace `version` in
-   `Cargo.toml`, `Version:` in `DEBIAN/control`, and `version` in
-   `app-builder.json`. Commit and push.
-2. Either push a tag, or run the workflow manually:
+The normal path is a `v*` tag. From a clean `main`, one command does the whole
+cut:
+
+```sh
+python3 scripts/release.py 0.1.1 --push
+```
+
+It checks that `main` is clean and current, bumps the workspace version in
+`Cargo.toml` and `Cargo.lock`, `DEBIAN/control` and `app-builder.json`, commits
+`Release 0.1.1`, creates the annotated tag `v0.1.1`, pushes `main` and the tag.
+The tag starts `.github/workflows/release.yml`. Without `--push` it stops after
+the local commit and tag and prints the two push commands instead.
+
+The same by hand:
+
+1. Set the same version in `Cargo.toml`, `DEBIAN/control` and
+   `app-builder.json`, then refresh the lock with
+   `cargo update --workspace`.
+2. Commit, tag and push:
 
    ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
-
-   # or, from main:
-   gh workflow run release.yml -f tag=v0.1.0
+   git tag v0.1.1
+   git push origin main
+   git push origin v0.1.1
    ```
 
-3. The workflow checks the three versions against the tag, runs the tests,
-   builds the static arm64 `.deb`, and attaches `cpz-soulseek_0.1.0_arm64.deb`
-   and `SHA256SUMS` to the GitHub Release.
+The release workflow checks the three versions against the tag, runs the tests,
+builds the static arm64 `.deb`, and attaches `cpz-soulseek_0.1.1_arm64.deb` and
+`SHA256SUMS` to the GitHub Release. A manual `workflow_dispatch` of the same
+workflow remains only for retrying a release from `main`.
 
 A GitHub Release is not a store listing: M5's and Gh0st's stores use the
 submission in [Publishing to the store](#publishing-to-the-store), which needs

@@ -1,3 +1,5 @@
 target/
 frames/
 *.deb
+__pycache__/
+*.pyc
