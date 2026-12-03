@@ -1,7 +1,8 @@
 Package: cpz-soulseek
 Version: 0.1.0
 Architecture: arm64
-Maintainer: cpz-soulseek contributors
+Maintainer: Olex Maslakov <90701+jmas@users.noreply.github.com>
+Homepage: https://github.com/jmas/gh0st-soulseek-app
 Section: APPLaunch
 Priority: optional
 Description: Soulseek client for the CardputerZero
