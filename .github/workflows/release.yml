@@ -55,18 +55,28 @@ jobs:
             echo "::error::no version tag given"
             exit 1
           fi
+          # A suffix (v0.1.0-dev.1, v0.1.0-rc.1) is a pre-release: the base
+          # version is what the three files must carry, and the GitHub
+          # release is marked prerelease so it never becomes "latest".
+          base="${tag%%-*}"
+          prerelease=false
+          if [ "$base" != "$tag" ]; then
+            prerelease=true
+          fi
           deb="$(sed -n 's/^Version: //p' DEBIAN/control)"
           app="$(python3 -c 'import json; print(json.load(open("app-builder.json"))["version"])')"
           cargo="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          echo "tag=$tag debian=$deb app-builder=$app cargo=$cargo"
+          echo "tag=$tag base=$base prerelease=$prerelease debian=$deb app-builder=$app cargo=$cargo"
           for version in "$deb" "$app" "$cargo"; do
-            if [ "$version" != "$tag" ]; then
-              echo "::error::version mismatch: tag v$tag, DEBIAN/control $deb, app-builder.json $app, Cargo.toml $cargo"
+            if [ "$version" != "$base" ]; then
+              echo "::error::version mismatch: tag v$tag has base $base, but DEBIAN/control is $deb, app-builder.json is $app and Cargo.toml is $cargo"
               exit 1
             fi
           done
           echo "tag=v$tag" >> "$GITHUB_OUTPUT"
           echo "version=$tag" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
       - name: Test
         run: cargo test --workspace --locked
@@ -92,20 +102,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           set -euo pipefail
+          release_flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            release_flags+=(--prerelease)
+          fi
           assets=(cpz-soulseek_*.deb SHA256SUMS)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "$TAG already has a release; updating its assets"
             gh release upload "$TAG" "${assets[@]}" \
               --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$TAG" --title "Soulseek $VERSION" \
-              --repo "$GITHUB_REPOSITORY"
+              "${release_flags[@]}" --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" \
               --title "Soulseek $VERSION" \
               --target "$GITHUB_SHA" \
               --generate-notes \
+              "${release_flags[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               "${assets[@]}"
           fi
