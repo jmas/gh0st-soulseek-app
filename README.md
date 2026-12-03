@@ -187,6 +187,30 @@ which is the point of running behind. If the user turns background execution
 off for this app, the shell freezes the app's cgroup; the helper is in it, so
 downloads pause until the app comes back.
 
+## Stability and reconnects
+
+The helper sends a Soulseek keepalive ping every minute, so an idle session
+survives the server's own idle check as well as the router's NAT timeout. TCP
+keepalive is set on the server socket too.
+
+If the session is lost anyway, the helper keeps the login and a list of the
+wanted downloads, retries with backoff (2 s up to 5 min), and on success queues
+the unfinished files again. The library resumes each `.part`, so a transfer
+continues where it stopped. The search results stay on the page across the
+reconnect; only their peers' availability can change. A deliberate logout, a
+different account, or a `Displaced` loss (another client logged in with the
+same name) does not auto-retry.
+
+The helper writes two logs in the app's data folder:
+
+```text
+~/.local/share/cpz-soulseek/helper.log    state changes, logins, losses, reconnects
+~/.local/share/cpz-soulseek/library.log   the Soulseek library's own log
+```
+
+If the app goes offline again, the last lines say whether the server closed
+the socket, the login was refused, or the user's name was taken elsewhere.
+
 ## Publishing to the store
 
 Gh0st's Store lists M5Stack's CardputerZero catalog: it reads the same
@@ -235,6 +259,7 @@ the [app-builder.json schema](https://github.com/CardputerZero/AppBuilder/blob/m
 and, on the Gh0st side,
 [docs/store.md](https://github.com/therezor/CardPuterZeroOS/blob/main/docs/store.md).
 
+
 ## What is here, and what is not
 
 Working:
@@ -243,6 +268,7 @@ Working:
 - live text search with size, bitrate, free slots and peer speed
 - queue downloads, progress, speed, cancel, clear finished, retry
 - background downloads and shell notices behind another app or a dark screen
+- automatic reconnect with the search results kept and the transfer queue resumed
 - keyring storage, download folder setting, Help/menu, simulator
 
 Not in this first version:

@@ -14,13 +14,15 @@ use soulseek_rs::types::{DownloadStatus, SessionLoss};
 use soulseek_rs::{CancelHandle, Client, ClientSettings};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a search listens before it stops collecting, as the reference
 /// client does. Results stream to the app while it runs.
@@ -28,14 +30,20 @@ const SEARCH_WINDOW: Duration = Duration::from_secs(10);
 /// The helper's loop: read commands, poll state, flush events.
 /// How often the client's accumulated state is read while online.
 const POLL: Duration = Duration::from_millis(250);
+/// Traffic on the server link, even when a session is otherwise idle. TCP
+/// keepalive alone keeps the NAT hole open; a ping every minute also keeps
+/// the server's own idle check from calling the session dead.
+const PING: Duration = Duration::from_secs(60);
 /// The app keeps a bounded shortlist; sending more only walks memory.
 const MAX_HITS: usize = 500;
 
 fn main() {
+    init_logging();
     let Some(fd) = link_fd() else {
         eprintln!("cpz-soulseekd: CPZ_LINK_FD is not set");
         return;
     };
+    log_event("helper start");
     // The app is our reason to exist: if it dies, go with it.
     #[cfg(target_os = "linux")]
     // SAFETY: prctl with PR_SET_PDEATHSIG is a plain syscall on this process.
@@ -52,6 +60,13 @@ fn main() {
         login_rx: None,
         login_cancel: None,
         login_user: String::new(),
+        login_pass: String::new(),
+        login_is_reconnect: false,
+        wanted: Vec::new(),
+        auto_reconnect: false,
+        reconnect_at: None,
+        reconnect_tries: 0,
+        last_ping: Instant::now(),
         search: None,
         pending: None,
         done_tx,
@@ -100,6 +115,71 @@ fn default_download_dir() -> PathBuf {
         .join("Downloads/Soulseek")
 }
 
+fn app_dir() -> Option<PathBuf> {
+    let home = env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/cpz-soulseek");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// The library's own log, in the app's data folder, so `report` and
+/// `session_loss` are not lost with the journal.
+fn init_logging() {
+    let Some(dir) = app_dir() else {
+        return;
+    };
+    // SAFETY: main has not started a thread yet; these are read once by the
+    // library's logger on its first use.
+    unsafe {
+        if env::var_os("LOG_FILE").is_none() {
+            env::set_var("LOG_FILE", dir.join("library.log"));
+        }
+        if env::var_os("LOG_LEVEL").is_none() && env::var_os("RUST_LOG").is_none() {
+            env::set_var("LOG_LEVEL", "info");
+        }
+    }
+}
+
+/// One line about what the helper did. Kept small and rotated once, so a
+/// device that runs for a week still has the last failure in the log.
+fn log_event(msg: &str) {
+    let Some(dir) = app_dir() else {
+        return;
+    };
+    let path = dir.join("helper.log");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 2 * 1024 * 1024
+    {
+        let _ = std::fs::rename(&path, dir.join("helper.log.1"));
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "{now} {msg}");
+    }
+}
+
+/// Fills a password's bytes before it is replaced.
+fn wipe(text: &mut String) {
+    // SAFETY: writing zero bytes over the string's live buffer, then
+    // clearing it through the normal API.
+    unsafe {
+        for byte in text.as_mut_vec() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    text.clear();
+}
+
+#[derive(Clone)]
+struct Wanted {
+    user: String,
+    path: String,
+    size: u64,
+}
+
 struct SearchRun {
     query: String,
     cancel: Arc<AtomicBool>,
@@ -117,6 +197,15 @@ struct Helper {
     login_rx: Option<Receiver<Result<Client, String>>>,
     login_cancel: Option<CancelHandle>,
     login_user: String,
+    login_pass: String,
+    login_is_reconnect: bool,
+    /// Downloads to put back after a reconnect. The library's rows die with
+    /// its client; these do not.
+    wanted: Vec<Wanted>,
+    auto_reconnect: bool,
+    reconnect_at: Option<Instant>,
+    reconnect_tries: u32,
+    last_ping: Instant,
     search: Option<SearchRun>,
     /// A search asked for while another was still winding down.
     pending: Option<String>,
@@ -152,6 +241,44 @@ impl Helper {
                 break;
             }
             self.out.pop_front();
+        }
+    }
+
+    fn remember_wanted(&mut self, user: &str, path: &str, size: u64) {
+        if let Some(w) = self
+            .wanted
+            .iter_mut()
+            .find(|w| w.user == user && w.path == path)
+        {
+            w.size = size;
+            return;
+        }
+        self.wanted.push(Wanted {
+            user: user.to_string(),
+            path: path.to_string(),
+            size,
+        });
+    }
+
+    fn forget_wanted(&mut self, user: &str, path: &str) {
+        self.wanted.retain(|w| !(w.user == user && w.path == path));
+    }
+
+    fn requeue_wanted(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let dir = self.download_dir.to_string_lossy().into_owned();
+        let items = self.wanted.clone();
+        let mut queued = 0;
+        for w in items {
+            let _ = std::fs::create_dir_all(&self.download_dir);
+            if client.download(w.path, w.user, w.size, dir.clone()).is_ok() {
+                queued += 1;
+            }
+        }
+        if queued > 0 {
+            log_event(&format!("requeued {queued} downloads after reconnect"));
         }
     }
 
@@ -229,21 +356,39 @@ impl Helper {
     }
 
     fn start_login(&mut self, user: String, pass: String) {
+        self.start_login_inner(user, pass, false);
+    }
+
+    fn start_login_inner(&mut self, user: String, pass: String, reconnect: bool) {
         self.reset_session();
+        self.login_user = user.clone();
+        self.login_pass = pass;
+        self.login_is_reconnect = reconnect;
+        self.auto_reconnect = reconnect;
+        self.reconnect_at = None;
+        self.reconnect_tries = 0;
+        log_event(&format!("login start user={} reconnect={reconnect}", user));
         self.send(&["dls_clear"]);
-        self.send(&["state", "connecting", ""]);
+        self.send(&[
+            "state",
+            if reconnect {
+                "reconnecting"
+            } else {
+                "connecting"
+            },
+            if reconnect { "Trying to reconnect" } else { "" },
+        ]);
         self.flush();
         let settings = ClientSettings {
             enable_listen: false,
             shared_directories: Vec::new(),
-            ..ClientSettings::new(user.clone(), pass)
+            ..ClientSettings::new(user, self.login_pass.clone())
         };
         let client = Client::with_settings(settings);
         let cancel = client.cancel_handle();
         let (tx, rx) = mpsc::channel();
         self.login_rx = Some(rx);
         self.login_cancel = Some(cancel);
-        self.login_user = user;
         thread::spawn(move || {
             let mut client = client;
             let result = client.connect().and_then(|()| client.login());
@@ -252,7 +397,7 @@ impl Helper {
                     let _ = tx.send(Ok(client));
                 }
                 Ok(false) => {
-                    let _ = tx.send(Err("The server rejected the login".into()));
+                    let _ = tx.send(Err("rejected: the server refused the login".into()));
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e.to_string()));
@@ -261,8 +406,24 @@ impl Helper {
         });
     }
 
+    fn schedule_reconnect(&mut self, reason: &str) {
+        const DELAYS: [u64; 8] = [2, 5, 10, 20, 30, 60, 120, 300];
+        let index = (self.reconnect_tries as usize).min(DELAYS.len() - 1);
+        let secs = DELAYS[index];
+        self.reconnect_tries = self.reconnect_tries.saturating_add(1);
+        self.reconnect_at = Some(Instant::now() + Duration::from_secs(secs));
+        let note = format!("{reason}; retrying in {secs}s");
+        log_event(&format!("reconnect scheduled: {note}"));
+        self.send(&["state", "reconnecting", &proto::esc(&note)]);
+    }
+
     fn cancel_login(&mut self) {
         self.reset_session();
+        self.auto_reconnect = false;
+        self.reconnect_at = None;
+        self.reconnect_tries = 0;
+        self.login_is_reconnect = false;
+        log_event("login cancelled by the app");
     }
 
     fn poll_login(&mut self) {
@@ -273,43 +434,77 @@ impl Helper {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                self.reset_session();
-                self.send(&["state", "offline", "The login helper stopped"]);
+                let reconnect = self.login_is_reconnect;
+                self.login_rx = None;
+                self.login_cancel = None;
+                self.login_is_reconnect = false;
+                log_event("login thread stopped");
+                if reconnect && self.auto_reconnect {
+                    self.schedule_reconnect("the login helper stopped");
+                } else {
+                    self.auto_reconnect = false;
+                    self.send(&["state", "offline", "The login helper stopped"]);
+                }
                 return;
             }
         };
+        let reconnect = self.login_is_reconnect;
         self.login_rx = None;
         self.login_cancel = None;
+        self.login_is_reconnect = false;
         match result {
             Ok(client) => {
                 let _ = std::fs::create_dir_all(&self.download_dir);
                 self.client = Some(Arc::new(client));
-                let user = std::mem::take(&mut self.login_user);
+                self.last_ping = Instant::now();
+                self.reconnect_at = None;
+                self.reconnect_tries = 0;
+                self.auto_reconnect = true;
+                log_event(&format!(
+                    "login ok user={} reconnect={reconnect}",
+                    self.login_user
+                ));
+                let user = self.login_user.clone();
                 self.send(&["state", "online", &proto::esc(&user)]);
+                self.requeue_wanted();
             }
             Err(e) => {
-                self.login_user.clear();
-                self.send(&["state", "offline", &proto::esc(&e)]);
+                log_event(&format!("login failed: {e}"));
+                if reconnect && self.auto_reconnect && !e.starts_with("rejected:") {
+                    self.schedule_reconnect(&e);
+                } else {
+                    self.auto_reconnect = false;
+                    self.reconnect_at = None;
+                    self.send(&["state", "offline", &proto::esc(&e)]);
+                }
             }
         }
     }
 
     fn logout(&mut self) {
+        self.auto_reconnect = false;
+        self.reconnect_at = None;
+        self.reconnect_tries = 0;
+        self.login_is_reconnect = false;
+        self.wanted.clear();
+        self.login_user.clear();
+        wipe(&mut self.login_pass);
+        log_event("logout");
         self.reset_session();
         self.send(&["dls_clear"]);
         self.send(&["state", "offline", ""]);
     }
 
     /// Drops the client and everything tied to its session, without
-    /// telling the app. A search thread still holding an Arc sees the
-    /// cancel flag and lets go within its 100 ms poll; the Client drops
-    /// and disconnects then.
+    /// telling the app. The login name and password stay for a reconnect;
+    /// the download list stays so it can be queued again. A search thread
+    /// still holding an Arc sees the cancel flag and lets go within its
+    /// 100 ms poll; the Client drops and disconnects then.
     fn reset_session(&mut self) {
         if let Some(cancel) = self.login_cancel.take() {
             cancel.cancel();
         }
         self.login_rx = None;
-        self.login_user.clear();
         if let Some(s) = &self.search {
             s.cancel.store(true, Ordering::Relaxed);
         }
@@ -444,8 +639,10 @@ impl Helper {
     }
 
     fn download(&mut self, user: String, path: String, size: u64) {
+        self.remember_wanted(&user, &path, size);
         let Some(client) = self.client.clone() else {
-            self.send(&["log", "Not connected"]);
+            self.send(&["log", "Queued for the next connection"]);
+            log_event(&format!("download remembered offline {}", basename(&path)));
             return;
         };
         let _ = std::fs::create_dir_all(&self.download_dir);
@@ -457,23 +654,28 @@ impl Helper {
             }
         }
         let dir = self.download_dir.to_string_lossy().into_owned();
-        match client.download(path.clone(), user, size, dir) {
+        match client.download(path.clone(), user.clone(), size, dir) {
             Ok(_) => {
                 let name = basename(&path);
                 self.send(&["log", &proto::esc(&format!("Queued {name}"))]);
+                log_event(&format!("download queued {name}"));
             }
             Err(e) => {
+                self.forget_wanted(&user, &path);
                 self.send(&["log", &proto::esc(&format!("Could not queue: {e}"))]);
+                log_event(&format!("download queue failed: {e}"));
             }
         }
     }
 
     fn cancel(&mut self, user: String, path: String) {
+        self.forget_wanted(&user, &path);
         let Some(client) = &self.client else {
             return;
         };
         if client.cancel_download(&user, &path) {
             self.send(&["log", "Transfer cancelled"]);
+            log_event(&format!("download cancelled {}", basename(&path)));
         }
     }
 
@@ -490,6 +692,22 @@ impl Helper {
 
     fn poll(&mut self) {
         self.poll_login();
+        if self.client.is_none()
+            && self.login_rx.is_none()
+            && self.auto_reconnect
+            && let Some(at) = self.reconnect_at
+            && Instant::now() >= at
+        {
+            if !self.login_user.is_empty() && !self.login_pass.is_empty() {
+                let user = self.login_user.clone();
+                let pass = self.login_pass.clone();
+                self.start_login_inner(user, pass, true);
+            } else {
+                self.auto_reconnect = false;
+                self.reconnect_at = None;
+                self.send(&["state", "offline", "No saved login"]);
+            }
+        }
         while let Ok((query, error)) = self.done_rx.try_recv() {
             if self.search.as_ref().is_some_and(|s| s.query == query) {
                 if let Some(error) = error {
@@ -511,12 +729,38 @@ impl Helper {
         }
         self.poll_hits();
         self.poll_downloads(&client);
+        if self.last_ping.elapsed() >= PING {
+            self.last_ping = Instant::now();
+            match client.ping_server() {
+                Ok(()) => log_event("ping ok"),
+                Err(e) => {
+                    log_event(&format!("ping failed: {e}"));
+                    self.session_lost(SessionLoss::Disconnected);
+                }
+            }
+        }
     }
 
     fn session_lost(&mut self, loss: SessionLoss) {
-        self.send(&["state", "offline", &proto::esc(&loss.to_string())]);
-        self.reset_session();
+        let reason = loss.to_string();
+        log_event(&format!("session lost: {reason}"));
         self.send(&["dls_clear"]);
+        let displaced = matches!(loss, SessionLoss::Displaced);
+        self.reset_session();
+        if displaced {
+            self.auto_reconnect = false;
+            self.reconnect_at = None;
+            self.send(&["state", "offline", &proto::esc(&reason)]);
+            return;
+        }
+        if self.login_user.is_empty() || self.login_pass.is_empty() {
+            self.auto_reconnect = false;
+            self.reconnect_at = None;
+            self.send(&["state", "offline", &proto::esc(&reason)]);
+            return;
+        }
+        self.auto_reconnect = true;
+        self.schedule_reconnect(&reason);
     }
 
     fn poll_downloads(&mut self, client: &Client) {
@@ -525,6 +769,17 @@ impl Helper {
         for d in &downloads {
             seen.insert(d.token);
             let (state, bytes, total, speed, note) = describe(&d.status, d.size, d.queue_position);
+            if matches!(state, "done" | "cancelled" | "failed" | "timeout") {
+                // History does not need to be queued again after a
+                // reconnect. A failure is the user's call to retry.
+                self.forget_wanted(&d.username, &d.filename);
+            } else if let Some(w) = self
+                .wanted
+                .iter_mut()
+                .find(|w| w.user == d.username && w.path == d.filename)
+            {
+                w.size = d.size;
+            }
             let signature = format!("{state}|{bytes}|{total}|{speed}|{note}");
             if self.dl_sig.get(&d.token) == Some(&signature) {
                 continue;
