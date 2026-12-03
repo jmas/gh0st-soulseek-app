@@ -154,6 +154,15 @@ mod tests {
         let (a, b) = pair().unwrap();
         assert!(matches!(recv(a.as_raw_fd()), Recv::Empty));
         drop(b);
-        assert!(matches!(recv(a.as_raw_fd()), Recv::Closed));
+        // The close reaches the other end asynchronously: on Linux a
+        // datagram socket can answer EAGAIN once before it reads as hung
+        // up. Poll the link the way the helper's loop does.
+        for _ in 0..100 {
+            if matches!(recv(a.as_raw_fd()), Recv::Closed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the peer closed but the link never read as closed");
     }
 }
