@@ -215,13 +215,13 @@ The same script syntax works for taps: `down`, `enter`, `d`, `wait 500`.
 | `Del` | cancel the selected transfer (asks first) |
 | `E` | clear the search results |
 | `Bksp` | clear finished transfers |
-| `8` | the app menu: Search again, Clear results, Download folder, Log out, Help, Close |
+| `8` | the app menu: folder actions, Search again, Clear results, Download location, Log out, Help, Close |
 | `Fn+H` | Help, built from the page's commands |
 | `Esc` | back one step; on the first page, held 3 s, close the app |
 
 `F`, `X`, `Z` and `C` are the four arrows, bare or with Fn, as everywhere in
 Gh0st; no action is bound to them. The command letters avoid the arrow keys:
-`G` connect, `S` find, `D` downloads, `R` search again, `P` download folder,
+`G` connect, `S` find, `D` downloads, `R` search again, `P` download location,
 `L` log out, `E` clear results. `Bksp` is only bound in the transfer list,
 where nothing types, so it always edits the query while the search field has
 focus. `PgUp`/`PgDn` (`Fn+L`/`Fn+M`) and `End` (`Fn+N`) move through a list.
@@ -233,6 +233,36 @@ download can be queued again with Enter; the library resumes its `.part`.
 
 ![the transfer list](docs/downloads.png)
 
+### Search, folders and users
+
+Search results are two lines: the file name, then the user, folder and
+quality. The query and result count live in the top bar, so three results fit
+and every row still carries the folder and bitrate.
+
+Select a result and open the menu on `8`:
+
+- **Open folder** reads that result's folder and shows its files. The app
+  shows the matching search hits at once and swaps in the full folder when the
+  peer answers.
+- **Download folder** queues the whole folder without opening it. The helper
+  reads the folder, asks for its direct files, and adds them to the transfer
+  list.
+- **Browse user's folders** reads the user's share and lists every folder with
+  its file count and size.
+
+In a folder, `Enter` queues the selected file and `7` / menu → Download folder
+queues the whole folder. In the user's folder list, `Enter` opens the selected
+folder. `Esc` goes back: from a folder to its user list when it was opened
+there, otherwise to the search.
+
+A folder download keeps the remote folder as its own folder inside the
+download location. For `@@abc\Music\Album\Song.flac` and the default
+`~/Downloads/Soulseek`, the file lands at
+`~/Downloads/Soulseek/Album/Song.flac`: the selected folder's own name is used
+and the share's `@@alias` root is dropped. A file picked inside a folder view
+uses the same layout. A single result queued from search keeps the old flat
+layout.
+
 ### Settings
 
 - `~/.config/cardputerzero/config.json` holds the username and the download
@@ -241,7 +271,7 @@ download can be queued again with Enter; the library resumes its `.part`.
 - The keyring item is labelled `Soulseek login`, with the attributes
   `service=cpz-soulseek` and `user=<username>`.
 - The default download folder is `~/Downloads/Soulseek`. Menu → Download
-  folder changes it; the helper is told at once.
+  location changes it; the helper is told at once.
 - Files are saved by the library, with a resumable `<file>.part` beside the
   final name. A download survives an app restart only in the sense that
   re-queueing the same file resumes from the partial.
@@ -350,15 +380,19 @@ Working:
 
 - login and session-loss reporting, with a Stop chip while connecting
 - live text search with size, bitrate, free slots and peer speed
+- two-line results, with the folder, quality and peer visible under the name
+- browse a user's folders, open one folder, or download it without opening it
+- folder downloads keep their remote path as a local subfolder
 - queue downloads, progress, speed, cancel, clear finished, retry
 - background downloads and shell notices behind another app or a dark screen
 - automatic reconnect with the search results kept and the transfer queue resumed
-- keyring storage, download folder setting, Help/menu, simulator
+- keyring storage, download location setting, Help/menu, simulator
 
 Not in this first version:
 
-- sharing/uploading, the listener, browse, wishlist, rooms and private messages
-  (the library supports them; the UI does not expose them yet)
+- sharing/uploading, the listener, folder requests for a whole subtree,
+  wishlist, rooms and private messages (the library supports them; the UI does
+  not expose them yet)
 - more than one search at a time, and more than the first 500 hits of a search
 - a keyring-unlock card when the keyring is locked: the app then asks for the
   password again

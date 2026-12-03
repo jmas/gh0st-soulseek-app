@@ -11,13 +11,13 @@
 
 use cpz_soulseek_proto as proto;
 use soulseek_rs::types::{DownloadStatus, SessionLoss};
-use soulseek_rs::{CancelHandle, Client, ClientSettings};
+use soulseek_rs::{CancelHandle, Client, ClientSettings, SharedDirectory, SharedFileEntry};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::fd::RawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -30,12 +30,22 @@ const SEARCH_WINDOW: Duration = Duration::from_secs(10);
 /// The helper's loop: read commands, poll state, flush events.
 /// How often the client's accumulated state is read while online.
 const POLL: Duration = Duration::from_millis(250);
+/// A peer can take a while to answer a browse or a folder request. The
+/// library keeps its own pending entries, but gives no event when a peer
+/// stays silent, so the helper sets its own limit.
+const BROWSE_WINDOW: Duration = Duration::from_secs(20);
 /// Traffic on the server link, even when a session is otherwise idle. TCP
 /// keepalive alone keeps the NAT hole open; a ping every minute also keeps
 /// the server's own idle check from calling the session dead.
 const PING: Duration = Duration::from_secs(60);
 /// The app keeps a bounded shortlist; sending more only walks memory.
 const MAX_HITS: usize = 500;
+/// A folder is a user action, not a search result: keep one folder's worth
+/// of rows bounded, and queue at most this many in one go.
+const MAX_FOLDER_FILES: usize = 500;
+/// A share can hold thousands of folders. The app only needs a browsable
+/// list, and a bounded one keeps the link and the list calm.
+const MAX_BROWSE_DIRS: usize = 1000;
 
 fn main() {
     init_logging();
@@ -63,6 +73,11 @@ fn main() {
         login_pass: String::new(),
         login_is_reconnect: false,
         wanted: Vec::new(),
+        targets: HashMap::new(),
+        pending_browse: None,
+        pending_folder: None,
+        browse_cache: None,
+        folder_cache: None,
         auto_reconnect: false,
         reconnect_at: None,
         reconnect_tries: 0,
@@ -178,6 +193,9 @@ struct Wanted {
     user: String,
     path: String,
     size: u64,
+    /// The local directory this file was first queued into. A folder
+    /// download keeps its subfolder across a reconnect or a retry.
+    dir: PathBuf,
 }
 
 struct SearchRun {
@@ -185,6 +203,35 @@ struct SearchRun {
     cancel: Arc<AtomicBool>,
     sent: usize,
     total: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderAsk {
+    /// The app is opening the folder and wants its files.
+    View,
+    /// The app asked to download the folder without showing it.
+    Download,
+}
+
+struct PendingBrowse {
+    user: String,
+    deadline: Instant,
+}
+
+struct PendingFolder {
+    user: String,
+    dir: String,
+    ask: FolderAsk,
+    deadline: Instant,
+}
+
+/// A folder the helper has read: the name the app asked for and the name
+/// the peer used, so a retry or a path match can use the authoritative one.
+struct FolderData {
+    user: String,
+    requested: String,
+    actual: String,
+    files: Vec<SharedFileEntry>,
 }
 
 struct Helper {
@@ -202,6 +249,13 @@ struct Helper {
     /// Downloads to put back after a reconnect. The library's rows die with
     /// its client; these do not.
     wanted: Vec<Wanted>,
+    /// Where a file went, even after its transfer left `wanted`: a retry
+    /// from the app should land in the same folder again.
+    targets: HashMap<(String, String), PathBuf>,
+    pending_browse: Option<PendingBrowse>,
+    pending_folder: Option<PendingFolder>,
+    browse_cache: Option<(String, Vec<SharedDirectory>)>,
+    folder_cache: Option<FolderData>,
     auto_reconnect: bool,
     reconnect_at: Option<Instant>,
     reconnect_tries: u32,
@@ -244,19 +298,21 @@ impl Helper {
         }
     }
 
-    fn remember_wanted(&mut self, user: &str, path: &str, size: u64) {
+    fn remember_wanted(&mut self, user: &str, path: &str, size: u64, dir: PathBuf) {
         if let Some(w) = self
             .wanted
             .iter_mut()
             .find(|w| w.user == user && w.path == path)
         {
             w.size = size;
+            w.dir = dir;
             return;
         }
         self.wanted.push(Wanted {
             user: user.to_string(),
             path: path.to_string(),
             size,
+            dir,
         });
     }
 
@@ -268,12 +324,14 @@ impl Helper {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let dir = self.download_dir.to_string_lossy().into_owned();
         let items = self.wanted.clone();
         let mut queued = 0;
         for w in items {
-            let _ = std::fs::create_dir_all(&self.download_dir);
-            if client.download(w.path, w.user, w.size, dir.clone()).is_ok() {
+            let _ = std::fs::create_dir_all(&w.dir);
+            if client
+                .download(w.path, w.user, w.size, w.dir.to_string_lossy().into_owned())
+                .is_ok()
+            {
                 queued += 1;
             }
         }
@@ -336,7 +394,22 @@ impl Helper {
                 let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
                 let path = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
                 let size = m.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
-                self.download(user, path, size);
+                let folder = m.get(4).map(|s| proto::unesc(s));
+                self.download(user, path, size, folder);
+            }
+            "download_dir" => {
+                let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
+                let dir = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
+                self.download_dir(user, dir);
+            }
+            "browse" => {
+                let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
+                self.browse_user(user);
+            }
+            "folder" => {
+                let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
+                let dir = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
+                self.open_folder(user, dir);
             }
             "cancel" => {
                 let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
@@ -487,6 +560,11 @@ impl Helper {
         self.reconnect_tries = 0;
         self.login_is_reconnect = false;
         self.wanted.clear();
+        self.targets.clear();
+        self.pending_browse = None;
+        self.pending_folder = None;
+        self.browse_cache = None;
+        self.folder_cache = None;
         self.login_user.clear();
         wipe(&mut self.login_pass);
         log_event("logout");
@@ -510,6 +588,10 @@ impl Helper {
         }
         self.search = None;
         self.pending = None;
+        self.pending_browse = None;
+        self.pending_folder = None;
+        self.browse_cache = None;
+        self.folder_cache = None;
         self.sent_hits.clear();
         self.dl_sig.clear();
         if let Some(client) = self.client.take() {
@@ -638,14 +720,39 @@ impl Helper {
         }
     }
 
-    fn download(&mut self, user: String, path: String, size: u64) {
-        self.remember_wanted(&user, &path, size);
-        let Some(client) = self.client.clone() else {
-            self.send(&["log", "Queued for the next connection"]);
-            log_event(&format!("download remembered offline {}", basename(&path)));
-            return;
+    fn download(&mut self, user: String, path: String, size: u64, folder: Option<String>) {
+        let target = match folder {
+            Some(dir) if !dir.is_empty() => local_folder(&self.download_dir, &dir),
+            _ => self
+                .targets
+                .get(&(user.clone(), path.clone()))
+                .cloned()
+                .unwrap_or_else(|| self.download_dir.clone()),
         };
-        let _ = std::fs::create_dir_all(&self.download_dir);
+        self.queue_one(&user, &path, size, target, true);
+    }
+
+    /// Queues one file into `dir`. `announce` is false for a folder, where
+    /// the app gets one summary instead of a toast per track.
+    fn queue_one(
+        &mut self,
+        user: &str,
+        path: &str,
+        size: u64,
+        dir: PathBuf,
+        announce: bool,
+    ) -> bool {
+        self.remember_wanted(user, path, size, dir.clone());
+        self.targets
+            .insert((user.to_string(), path.to_string()), dir.clone());
+        let Some(client) = self.client.clone() else {
+            if announce {
+                self.send(&["log", "Queued for the next connection"]);
+            }
+            log_event(&format!("download remembered offline {}", basename(path)));
+            return true;
+        };
+        let _ = std::fs::create_dir_all(&dir);
         // A retry after a failure replaces the dead row rather than stacking
         // a second one beside it.
         for d in client.get_all_downloads() {
@@ -653,19 +760,232 @@ impl Helper {
                 let _ = client.remove_download(&d.username, &d.filename);
             }
         }
-        let dir = self.download_dir.to_string_lossy().into_owned();
-        match client.download(path.clone(), user.clone(), size, dir) {
+        let local = dir.to_string_lossy().into_owned();
+        match client.download(path.to_string(), user.to_string(), size, local) {
             Ok(_) => {
-                let name = basename(&path);
-                self.send(&["log", &proto::esc(&format!("Queued {name}"))]);
+                let name = basename(path);
+                if announce {
+                    self.send(&["log", &proto::esc(&format!("Queued {name}"))]);
+                }
                 log_event(&format!("download queued {name}"));
+                true
             }
             Err(e) => {
-                self.forget_wanted(&user, &path);
-                self.send(&["log", &proto::esc(&format!("Could not queue: {e}"))]);
+                self.forget_wanted(user, path);
+                if announce {
+                    self.send(&["log", &proto::esc(&format!("Could not queue: {e}"))]);
+                }
                 log_event(&format!("download queue failed: {e}"));
+                false
             }
         }
+    }
+
+    /// Reads one folder if needed and queues every direct file in it, all
+    /// inside a local folder named after the remote one.
+    fn download_dir(&mut self, user: String, dir: String) {
+        if dir.is_empty() {
+            self.send(&["log", "That file has no folder to download"]);
+            return;
+        }
+        if let Some(data) = self.cached_folder(&user, &dir) {
+            self.queue_folder(&data);
+            return;
+        }
+        if let Some(d) = self.cached_browse_dir(&user, &dir) {
+            self.queue_folder(&d);
+            return;
+        }
+        if !self.request_folder(&user, &dir, FolderAsk::Download) {
+            return;
+        }
+        self.send(&["log", "Reading folder…"]);
+    }
+
+    fn browse_user(&mut self, user: String) {
+        if user.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.send(&["log", "Not connected"]);
+            return;
+        };
+        match client.browse_user(&user) {
+            Ok(()) => {
+                log_event(&format!("browse start user={user}"));
+                self.pending_browse = Some(PendingBrowse {
+                    user,
+                    deadline: Instant::now() + BROWSE_WINDOW,
+                });
+            }
+            Err(e) => {
+                self.send(&["log", &proto::esc(&format!("Could not browse: {e}"))]);
+            }
+        }
+    }
+
+    fn open_folder(&mut self, user: String, dir: String) {
+        if let Some(data) = self.cached_folder(&user, &dir) {
+            self.send_folder(&data);
+            return;
+        }
+        if let Some(d) = self.cached_browse_dir(&user, &dir) {
+            self.send_folder(&d);
+            return;
+        }
+        if self.request_folder(&user, &dir, FolderAsk::View) {
+            self.send(&["log", "Reading folder…"]);
+        }
+    }
+
+    fn request_folder(&mut self, user: &str, dir: &str, ask: FolderAsk) -> bool {
+        let Some(client) = self.client.clone() else {
+            self.send(&["log", "Not connected"]);
+            return false;
+        };
+        match client.request_folder_contents(user, dir) {
+            Ok(()) => {
+                self.pending_folder = Some(PendingFolder {
+                    user: user.to_string(),
+                    dir: dir.to_string(),
+                    ask,
+                    deadline: Instant::now() + BROWSE_WINDOW,
+                });
+                log_event(&format!("folder request user={user} dir={dir}"));
+                true
+            }
+            Err(e) => {
+                self.send(&["log", &proto::esc(&format!("Could not read folder: {e}"))]);
+                false
+            }
+        }
+    }
+
+    fn cached_folder(&self, user: &str, dir: &str) -> Option<FolderData> {
+        let data = self.folder_cache.as_ref()?;
+        if data.user != user {
+            return None;
+        }
+        if same_dir(&data.requested, dir) || same_dir(&data.actual, dir) {
+            Some(FolderData {
+                user: data.user.clone(),
+                requested: data.requested.clone(),
+                actual: data.actual.clone(),
+                files: data.files.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn cached_browse_dir(&mut self, user: &str, dir: &str) -> Option<FolderData> {
+        let (cached_user, dirs) = self.browse_cache.as_ref()?;
+        if cached_user != user {
+            return None;
+        }
+        let found = find_directory(dirs, dir)?;
+        let data = FolderData {
+            user: user.to_string(),
+            requested: dir.to_string(),
+            actual: found.name.clone(),
+            files: found.files.clone(),
+        };
+        self.folder_cache = Some(FolderData {
+            user: data.user.clone(),
+            requested: data.requested.clone(),
+            actual: data.actual.clone(),
+            files: data.files.clone(),
+        });
+        Some(data)
+    }
+
+    fn send_folder(&mut self, data: &FolderData) {
+        let mut files = data.files.clone();
+        files.sort_by_key(|a| a.name.to_lowercase());
+        let total = files.len();
+        let bytes: u64 = files.iter().map(|f| f.size).sum();
+        self.send(&[
+            "folder",
+            &proto::esc(&data.user),
+            &proto::esc(&data.actual),
+            "begin",
+            &total.to_string(),
+            &bytes.to_string(),
+        ]);
+        for file in files.iter().take(MAX_FOLDER_FILES) {
+            let bitrate = file.attribute(0).unwrap_or(0);
+            let duration = file.attribute(1).unwrap_or(0);
+            self.send(&[
+                "bfile",
+                &proto::esc(&data.user),
+                &proto::esc(&data.actual),
+                &proto::esc(&file.name),
+                &file.size.to_string(),
+                &bitrate.to_string(),
+                &duration.to_string(),
+            ]);
+        }
+        self.send(&[
+            "folder",
+            &proto::esc(&data.user),
+            &proto::esc(&data.actual),
+            "done",
+            &total.to_string(),
+        ]);
+    }
+
+    fn queue_folder(&mut self, data: &FolderData) {
+        if data.files.is_empty() {
+            self.send(&["log", "That folder is empty or not shared"]);
+            return;
+        }
+        let target = local_folder(&self.download_dir, &data.actual);
+        if let Err(e) = std::fs::create_dir_all(&target) {
+            self.send(&[
+                "log",
+                &proto::esc(&format!("Could not create the folder: {e}")),
+            ]);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.send(&["log", "Not connected"]);
+            return;
+        };
+        let present: HashSet<(String, String)> = client
+            .get_all_downloads()
+            .into_iter()
+            .filter(|d| !d.is_finished() || matches!(d.status, DownloadStatus::Completed))
+            .map(|d| (d.username, d.filename))
+            .collect();
+        let mut queued = 0;
+        let mut skipped = 0;
+        for file in data.files.iter().take(MAX_FOLDER_FILES) {
+            let path = join_remote(&data.actual, &file.name);
+            if present.contains(&(data.user.clone(), path.clone())) {
+                skipped += 1;
+                continue;
+            }
+            if self.queue_one(&data.user, &path, file.size, target.clone(), false) {
+                queued += 1;
+            }
+        }
+        let name = basename(&data.actual);
+        let extra = if data.files.len() > MAX_FOLDER_FILES {
+            format!(" (first {MAX_FOLDER_FILES} of {})", data.files.len())
+        } else if skipped > 0 {
+            format!(", {skipped} already listed")
+        } else {
+            String::new()
+        };
+        let files = if queued == 1 { "file" } else { "files" };
+        self.send(&[
+            "log",
+            &proto::esc(&format!("Queued {queued} {files} into {name}{extra}")),
+        ]);
+        log_event(&format!(
+            "folder queued user={} dir={} files={queued} skipped={skipped}",
+            data.user, data.actual
+        ));
     }
 
     fn cancel(&mut self, user: String, path: String) {
@@ -687,6 +1007,123 @@ impl Helper {
             if d.is_finished() {
                 let _ = client.remove_download(&d.username, &d.filename);
             }
+        }
+    }
+
+    fn poll_browse(&mut self) {
+        let Some(pending) = self.pending_browse.as_ref() else {
+            return;
+        };
+        let user = pending.user.clone();
+        let deadline = pending.deadline;
+        let Some(client) = self.client.clone() else {
+            self.pending_browse = None;
+            return;
+        };
+        if let Some(dirs) = client.take_browse_result(&user) {
+            self.pending_browse = None;
+            self.finish_browse(user, dirs);
+        } else if Instant::now() >= deadline {
+            self.pending_browse = None;
+            let note = format!("{user} did not answer the browse request");
+            self.send(&["browse", &proto::esc(&user), "error", &proto::esc(&note)]);
+            log_event(&format!("browse timeout user={user}"));
+        }
+    }
+
+    fn finish_browse(&mut self, user: String, mut dirs: Vec<SharedDirectory>) {
+        dirs.sort_by_key(|a| a.name.to_lowercase());
+        let dir_count = dirs.len();
+        let file_count: usize = dirs.iter().map(|d| d.files.len()).sum();
+        self.send(&["browse", &proto::esc(&user), "begin"]);
+        for dir in dirs.iter().take(MAX_BROWSE_DIRS) {
+            let bytes: u64 = dir.files.iter().map(|f| f.size).sum();
+            self.send(&[
+                "bdir",
+                &proto::esc(&user),
+                &proto::esc(&dir.name),
+                &dir.files.len().to_string(),
+                &bytes.to_string(),
+            ]);
+        }
+        self.send(&[
+            "browse",
+            &proto::esc(&user),
+            "done",
+            &dir_count.to_string(),
+            &file_count.to_string(),
+        ]);
+        self.browse_cache = Some((user.clone(), dirs));
+        self.folder_cache = None;
+        log_event(&format!(
+            "browse done user={user} dirs={dir_count} files={file_count}"
+        ));
+    }
+
+    fn poll_folder(&mut self) {
+        let Some(pending) = self.pending_folder.as_ref() else {
+            return;
+        };
+        let user = pending.user.clone();
+        let dir = pending.dir.clone();
+        let ask = pending.ask;
+        let deadline = pending.deadline;
+        let Some(client) = self.client.clone() else {
+            self.pending_folder = None;
+            return;
+        };
+        if let Some(dirs) = client.take_folder_contents(&user, &dir) {
+            self.pending_folder = None;
+            self.finish_folder(user, dir, ask, dirs);
+        } else if Instant::now() >= deadline {
+            self.pending_folder = None;
+            let note = format!("{user} did not answer the folder request");
+            self.send(&[
+                "folder",
+                &proto::esc(&user),
+                &proto::esc(&dir),
+                "error",
+                &proto::esc(&note),
+            ]);
+            self.send(&["log", &proto::esc(&note)]);
+            log_event(&format!("folder timeout user={user} dir={dir}"));
+        }
+    }
+
+    fn finish_folder(
+        &mut self,
+        user: String,
+        requested: String,
+        ask: FolderAsk,
+        dirs: Vec<SharedDirectory>,
+    ) {
+        let Some(found) = find_directory(&dirs, &requested) else {
+            let note = "That folder is empty or not shared";
+            self.send(&[
+                "folder",
+                &proto::esc(&user),
+                &proto::esc(&requested),
+                "error",
+                &proto::esc(note),
+            ]);
+            self.send(&["log", note]);
+            return;
+        };
+        let data = FolderData {
+            user: user.clone(),
+            requested: requested.clone(),
+            actual: found.name.clone(),
+            files: found.files.clone(),
+        };
+        self.folder_cache = Some(FolderData {
+            user: data.user.clone(),
+            requested: data.requested.clone(),
+            actual: data.actual.clone(),
+            files: data.files.clone(),
+        });
+        match ask {
+            FolderAsk::View => self.send_folder(&data),
+            FolderAsk::Download => self.queue_folder(&data),
         }
     }
 
@@ -728,6 +1165,8 @@ impl Helper {
             return;
         }
         self.poll_hits();
+        self.poll_browse();
+        self.poll_folder();
         self.poll_downloads(&client);
         if self.last_ping.elapsed() >= PING {
             self.last_ping = Instant::now();
@@ -854,6 +1293,65 @@ fn basename(path: &str) -> String {
         .to_string()
 }
 
+/// Joins a shared folder and a file name with the separator the folder
+/// already uses. Soulseek paths are backslash-first, but some peers send
+/// forward slashes.
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string();
+    }
+    if dir.ends_with(['\\', '/']) {
+        return format!("{dir}{name}");
+    }
+    let sep = if dir.contains('\\') {
+        '\\'
+    } else if dir.contains('/') {
+        '/'
+    } else {
+        '\\'
+    };
+    format!("{dir}{sep}{name}")
+}
+
+/// Compares remote folders for navigation only: separators and case are not
+/// meaningful when the peer spells the same folder differently.
+fn same_dir(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+fn find_directory<'a>(dirs: &'a [SharedDirectory], wanted: &str) -> Option<&'a SharedDirectory> {
+    dirs.iter()
+        .find(|d| same_dir(&d.name, wanted))
+        .or_else(|| (dirs.len() == 1).then(|| &dirs[0]))
+}
+
+/// The local folder a folder download creates inside the download directory:
+/// the remote folder's own name. `@@user\Music\Album` becomes `Album`, so the
+/// files sit together in a folder of their own rather than loose in the
+/// download directory. Empty, `.` and `..` pieces are ignored; a share root
+/// has no name and stays the download directory itself.
+fn local_folder(download_dir: &Path, remote_dir: &str) -> PathBuf {
+    download_dir.join(local_subdir(remote_dir))
+}
+
+fn local_subdir(remote_dir: &str) -> PathBuf {
+    let name = remote_dir
+        .split(['\\', '/'])
+        .rfind(|part| !part.is_empty() && *part != "." && *part != "..")
+        .unwrap_or("");
+    if name.is_empty() || name.starts_with("@@") {
+        return PathBuf::new();
+    }
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return PathBuf::new();
+    }
+    PathBuf::from(clean)
+}
+
 /// How many files a search has collected, without cloning them.
 fn search_total(client: &Client, query: &str) -> usize {
     client
@@ -902,5 +1400,48 @@ mod tests {
     fn a_remote_path_loses_its_folders() {
         assert_eq!(basename("@@abc\\Music\\Song.flac"), "Song.flac");
         assert_eq!(basename("Music/Song.mp3"), "Song.mp3");
+    }
+
+    #[test]
+    fn a_folder_keeps_its_own_name_below_the_download_directory() {
+        assert_eq!(
+            local_subdir("@@abc\\Music\\Selected Ambient Works").to_string_lossy(),
+            "Selected Ambient Works"
+        );
+        assert_eq!(local_subdir("@@abc").to_string_lossy(), "");
+        assert_eq!(local_subdir("Music/Album").to_string_lossy(), "Album");
+        assert_eq!(
+            local_subdir("@@abc\\..\\Music\\\\Album\\").to_string_lossy(),
+            "Album"
+        );
+        assert_eq!(local_subdir("@@abc\\..").to_string_lossy(), "");
+    }
+
+    #[test]
+    fn a_folder_download_lands_in_its_own_folder_below_the_download_directory() {
+        assert_eq!(
+            local_folder(
+                Path::new("/home/you/Downloads/Soulseek"),
+                "@@abc\\Music\\Selected Ambient Works"
+            ),
+            PathBuf::from("/home/you/Downloads/Soulseek/Selected Ambient Works")
+        );
+    }
+
+    #[test]
+    fn a_folder_and_a_file_keep_their_separator() {
+        assert_eq!(
+            join_remote("@@abc\\Music", "Song.flac"),
+            "@@abc\\Music\\Song.flac"
+        );
+        assert_eq!(
+            join_remote("Music/Album", "Song.flac"),
+            "Music/Album/Song.flac"
+        );
+        assert_eq!(
+            join_remote("Music/Album/", "Song.flac"),
+            "Music/Album/Song.flac"
+        );
+        assert_eq!(join_remote("", "Song.flac"), "Song.flac");
     }
 }

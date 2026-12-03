@@ -81,6 +81,35 @@ started = time.time()
 search_started = 0.0
 
 
+def album_dir(user, album):
+    return "@@%s\\Music\\%s" % (user[:6], album)
+
+
+def tracks(user=None, album=None):
+    out = []
+    for pick in PICKS:
+        if user is not None and pick[0] != user:
+            continue
+        if album is not None and pick[1] != album:
+            continue
+        out.append(pick)
+    return out
+
+
+def start_download(user, path, size):
+    token = state["next_token"]
+    state["next_token"] += 1
+    state["downloads"][token] = {
+        "user": user,
+        "path": path,
+        "size": size,
+        "bytes": 0,
+        "state": "queued",
+        "started": time.time(),
+    }
+    send("dl", token, esc(user), esc(path), "queued", 0, size, 0, "queue 2")
+
+
 def handle(fields):
     verb = fields[0]
     if verb == "login":
@@ -107,17 +136,41 @@ def handle(fields):
         user = unesc(fields[1])
         path = unesc(fields[2])
         size = int(fields[3])
-        token = state["next_token"]
-        state["next_token"] += 1
-        state["downloads"][token] = {
-            "user": user,
-            "path": path,
-            "size": size,
-            "bytes": 0,
-            "state": "queued",
-            "started": time.time(),
-        }
-        send("dl", token, esc(user), esc(path), "queued", 0, size, 0, "queue 2")
+        start_download(user, path, size)
+    elif verb == "download_dir":
+        user = unesc(fields[1])
+        dir = unesc(fields[2])
+        album = dir.rsplit("\\", 1)[-1]
+        picks = tracks(user, album)
+        if not picks:
+            send("log", esc("That folder is empty or not shared"))
+        else:
+            for artist, record, name, size, bitrate in picks:
+                start_download(artist, dir + "\\" + name, size)
+            send("log", esc("Queued %d files into %s" % (len(picks), album)))
+    elif verb == "browse":
+        user = unesc(fields[1])
+        seen = []
+        for artist, record, name, size, bitrate in tracks(user):
+            dir = album_dir(artist, record)
+            if dir not in seen:
+                seen.append(dir)
+        send("browse", esc(user), "begin")
+        for dir in seen:
+            picks = tracks(user, dir.rsplit("\\", 1)[-1])
+            size = sum(p[3] for p in picks)
+            send("bdir", esc(user), esc(dir), len(picks), size)
+        send("browse", esc(user), "done", len(seen), len(tracks(user)))
+    elif verb == "folder":
+        user = unesc(fields[1])
+        dir = unesc(fields[2])
+        album = dir.rsplit("\\", 1)[-1]
+        picks = tracks(user, album)
+        size = sum(p[3] for p in picks)
+        send("folder", esc(user), esc(dir), "begin", len(picks), size)
+        for artist, record, name, file_size, bitrate in picks:
+            send("bfile", esc(user), esc(dir), esc(name), file_size, bitrate, 240)
+        send("folder", esc(user), esc(dir), "done", len(picks))
     elif verb == "cancel":
         user, path = unesc(fields[1]), unesc(fields[2])
         for token, dl in list(state["downloads"].items()):

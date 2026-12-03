@@ -17,9 +17,12 @@ events: the app never polls it with a request. The app's messages are commands.
 | `logout` | drop the session, keep the helper alive |
 | `search <query>` | run one search for 10 s; results stream back |
 | `cancel_search` | stop the running search early |
-| `download <user> <path> <size>` | queue a file; a finished row of the same file is replaced |
+| `download <user> <path> <size> [folder]` | queue a file; `folder` is the remote folder whose local subfolder it should keep |
 | `cancel <user> <path>` | cancel a queued or running transfer |
 | `clear` | forget every finished transfer |
+| `browse <user>` | read the user's whole share; the helper answers with folder summaries |
+| `folder <user> <dir>` | read one folder and stream its files |
+| `download_dir <user> <dir>` | queue every direct file in one folder, into that folder's own local subfolder |
 | `dir <path>` | set and create the download folder |
 | `quit` | disconnect and exit |
 
@@ -39,6 +42,14 @@ server takes its time, and `cancel_login` drops the client that was trying.
 | `search <query> begin 0` | a search started; the app clears its list |
 | `hit <query> <user> <size> <bitrate> <slots> <speed> <path>` | one new file |
 | `search <query> done <total>` | the window closed; `<total>` is every unique file seen, even past the 500 sent |
+| `browse <user> begin` | a share browse started; the app clears its folder list |
+| `bdir <user> <dir> <files> <bytes>` | one folder in that share, with its direct file count and size |
+| `browse <user> done <dirs> <files>` | the whole share is listed |
+| `browse <user> error <reason>` | the peer did not answer or the browse failed |
+| `folder <user> <dir> begin <files> <bytes>` | one folder started; the app clears its file list |
+| `bfile <user> <dir> <name> <size> <bitrate> <duration>` | one file in that folder |
+| `folder <user> <dir> done <total>` | the folder is listed; only the first 500 files are sent |
+| `folder <user> <dir> error <reason>` | the folder could not be read |
 | `dl <token> <user> <path> <state> <bytes> <total> <speed> <note>` | a transfer was added or changed |
 | `dl_remove <token>` | a transfer left the library's list |
 | `dls_clear` | forget the whole transfer list (login, logout, session loss) |
@@ -46,6 +57,14 @@ server takes its time, and `cancel_login` drops the client that was trying.
 
 Transfer states are `queued`, `active`, `paused`, `done`, `cancelled`,
 `failed` and `timeout`. `<note>` carries a failure reason or a queue place.
+
+A `download_dir` keeps the remote folder as a local subfolder: for
+`@@abc\Music\Album\Song.flac`, with `~/Downloads/Soulseek` as the download
+folder, the file lands in `~/Downloads/Soulseek/Album/Song.flac`. The folder's
+own name is used, the share's `@@alias` root is dropped, and empty or `..`
+pieces are ignored. A single `download` with the optional `<folder>` field uses
+the same rule, so picking a file out of a folder view also lands in that
+folder. Without it, a file goes straight into the download folder as before.
 
 The helper drops a `hit` for a query that is not the current one, and keeps a
 set of `(user, path, size)` so a later poll of the same result set sends

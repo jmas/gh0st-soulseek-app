@@ -35,6 +35,9 @@ const CANCEL: u32 = 9;
 const LOGOUT: u32 = 10;
 const FOLDER: u32 = 11;
 const STOP_CONNECT: u32 = 12;
+const OPEN_FOLDER: u32 = 13;
+const GET_FOLDER: u32 = 14;
+const BROWSE_USER: u32 = 15;
 const CANCEL_DIALOG: u32 = 20;
 const FOLDER_DIALOG: u32 = 21;
 
@@ -63,10 +66,13 @@ enum Mode {
 enum View {
     Search,
     Downloads,
+    Folder,
+    User,
 }
 
 struct Hit {
     label: String,
+    note: String,
     right: String,
     user: String,
     path: String,
@@ -74,6 +80,44 @@ struct Hit {
     bitrate: u32,
     slots: u8,
     speed: u32,
+}
+
+struct FolderFile {
+    label: String,
+    note: String,
+    right: String,
+    name: String,
+    size: u64,
+    bitrate: u32,
+    duration: u32,
+}
+
+struct FolderPage {
+    user: String,
+    dir: String,
+    title: String,
+    context: String,
+    files: Vec<FolderFile>,
+    total: usize,
+    loading: bool,
+    list: List,
+    from_user: bool,
+}
+
+struct DirView {
+    label: String,
+    note: String,
+    right: String,
+    name: String,
+}
+
+struct UserPage {
+    user: String,
+    title: String,
+    context: String,
+    dirs: Vec<DirView>,
+    loading: bool,
+    list: List,
 }
 
 struct DlView {
@@ -106,8 +150,12 @@ struct App {
     seen: HashSet<(String, String, u64)>,
     list: List,
     search_query: String,
+    search_context: String,
+    search_count: String,
     searching: bool,
     found: usize,
+    folder: Option<FolderPage>,
+    user_page: Option<UserPage>,
     downloads: HashMap<u32, DlView>,
     order: Vec<u32>,
     dl_list: List,
@@ -133,8 +181,12 @@ impl App {
             seen: HashSet::new(),
             list: List::stopping(),
             search_query: String::new(),
+            search_context: String::new(),
+            search_count: String::new(),
             searching: false,
             found: 0,
+            folder: None,
+            user_page: None,
             downloads: HashMap::new(),
             order: Vec::new(),
             dl_list: List::stopping(),
@@ -289,6 +341,9 @@ impl App {
         self.searching = false;
         self.clear_downloads();
         self.clear_results();
+        self.folder = None;
+        self.user_page = None;
+        self.view = View::Search;
         self.query = TextField::new();
         let _ = cx;
     }
@@ -315,9 +370,12 @@ impl App {
         self.found = 0;
         self.list.select(0);
         self.search_query.clone_from(&query);
+        self.refresh_search_context();
         if !self.send(&["search", &proto::esc(&query)]) {
             self.editing = true;
             self.search_query.clear();
+            self.search_context.clear();
+            self.search_count.clear();
             cx.toast("Not connected");
         }
     }
@@ -331,13 +389,224 @@ impl App {
         self.seen.clear();
         self.found = 0;
         self.search_query.clear();
+        self.search_context.clear();
+        self.search_count.clear();
         self.list.select(0);
+    }
+
+    fn refresh_search_context(&mut self) {
+        let shown = self.results.len();
+        let total = self.found.max(shown);
+        self.search_context.clear();
+        self.search_count.clear();
+        if self.search_query.is_empty() {
+            return;
+        }
+        let mut query: String = self.search_query.chars().take(8).collect();
+        if self.search_query.chars().count() > 8 {
+            query.push_str("...");
+        }
+        self.search_context = query;
+        self.search_count = if total == 1 {
+            "1 hit".into()
+        } else {
+            format!("{total} hits")
+        };
     }
 
     fn clear_downloads(&mut self) {
         self.downloads.clear();
         self.order.clear();
         self.dl_list.select(0);
+    }
+
+    fn selected_hit(&self) -> Option<&Hit> {
+        self.results.get(self.list.selected())
+    }
+
+    fn open_selected_folder(&mut self, cx: &mut Cx) {
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
+        let user = hit.user.clone();
+        let dir = parent_dir(&hit.path).to_string();
+        if dir.is_empty() {
+            cx.toast("That file is at the top of the share");
+            return;
+        }
+        let files: Vec<FolderFile> = self
+            .results
+            .iter()
+            .filter(|h| h.user == user && same_dir(parent_dir(&h.path), &dir))
+            .map(|h| FolderFile {
+                label: basename(&h.path),
+                note: quality_note(h.bitrate, 0),
+                right: h.right.clone(),
+                name: basename(&h.path),
+                size: h.size,
+                bitrate: h.bitrate,
+                duration: 0,
+            })
+            .collect();
+        self.begin_folder(user.clone(), dir.clone(), files, false);
+        if !self.send(&["folder", &proto::esc(&user), &proto::esc(&dir)]) {
+            cx.toast("Not connected");
+        }
+    }
+
+    fn open_user_folder(&mut self, cx: &mut Cx) {
+        let Some(page) = &self.user_page else {
+            return;
+        };
+        let Some(dir) = page.dirs.get(page.list.selected()) else {
+            return;
+        };
+        let user = page.user.clone();
+        let name = dir.name.clone();
+        self.begin_folder(user.clone(), name.clone(), Vec::new(), true);
+        if !self.send(&["folder", &proto::esc(&user), &proto::esc(&name)]) {
+            cx.toast("Not connected");
+        }
+    }
+
+    fn begin_folder(&mut self, user: String, dir: String, files: Vec<FolderFile>, from_user: bool) {
+        let total = files.len();
+        let title = basename(&dir);
+        let context = folder_context(&user, total);
+        let mut list = List::stopping();
+        list.set_len(files.len());
+        self.folder = Some(FolderPage {
+            user,
+            dir,
+            title,
+            context,
+            files,
+            total,
+            loading: true,
+            list,
+            from_user,
+        });
+        self.view = View::Folder;
+        self.editing = false;
+    }
+
+    fn browse_selected_user(&mut self, cx: &mut Cx) {
+        let user = match self.view {
+            View::Search => self.selected_hit().map(|h| h.user.clone()),
+            View::Folder => self.folder.as_ref().map(|f| f.user.clone()),
+            View::User => self.user_page.as_ref().map(|u| u.user.clone()),
+            View::Downloads => None,
+        }
+        .unwrap_or_default();
+        if user.is_empty() {
+            return;
+        }
+        let dirs = self.search_dirs_for(&user);
+        let context = format!("{} folders", dirs.len());
+        let mut list = List::stopping();
+        list.set_len(dirs.len());
+        self.user_page = Some(UserPage {
+            user: user.clone(),
+            title: user.clone(),
+            context,
+            dirs,
+            loading: true,
+            list,
+        });
+        self.view = View::User;
+        self.editing = false;
+        if !self.send(&["browse", &proto::esc(&user)]) {
+            cx.toast("Not connected");
+        }
+    }
+
+    /// Folders that the current search already knows for `user`, shown while
+    /// the full share is on its way.
+    fn search_dirs_for(&self, user: &str) -> Vec<DirView> {
+        let mut seen: HashMap<String, (usize, u64)> = HashMap::new();
+        for hit in &self.results {
+            if hit.user != user {
+                continue;
+            }
+            let dir = parent_dir(&hit.path).to_string();
+            if dir.is_empty() {
+                continue;
+            }
+            let entry = seen.entry(dir).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += hit.size;
+        }
+        let mut dirs: Vec<DirView> = seen
+            .into_iter()
+            .map(|(name, (files, bytes))| DirView {
+                label: basename(&name),
+                note: display_dir(&name),
+                right: format!("{files} · {}", human_size(bytes)),
+                name,
+            })
+            .collect();
+        dirs.sort_by_key(|a| a.note.to_lowercase());
+        dirs
+    }
+
+    /// The folder to act on: the selected hit's parent, the open folder, or
+    /// the folder picked in the user's share.
+    fn folder_target(&self) -> Option<(String, String)> {
+        match self.view {
+            View::Search => self
+                .selected_hit()
+                .map(|h| (h.user.clone(), parent_dir(&h.path).to_string())),
+            View::Folder => self
+                .folder
+                .as_ref()
+                .map(|f| (f.user.clone(), f.dir.clone())),
+            View::User => self.user_page.as_ref().and_then(|u| {
+                u.dirs
+                    .get(u.list.selected())
+                    .map(|d| (u.user.clone(), d.name.clone()))
+            }),
+            View::Downloads => None,
+        }
+        .filter(|(_, dir)| !dir.is_empty())
+    }
+
+    fn download_selected_folder(&mut self, cx: &mut Cx) {
+        let Some((user, dir)) = self.folder_target() else {
+            cx.toast("That file is at the top of the share");
+            return;
+        };
+        if !self.send(&["download_dir", &proto::esc(&user), &proto::esc(&dir)]) {
+            cx.toast("Not connected");
+        } else if let Some(data) = self.folder.as_ref()
+            && same_dir(&data.dir, &dir)
+            && data.total > 0
+        {
+            cx.toast(&format!("Queuing {} files", data.total));
+        } else {
+            cx.toast("Reading folder…");
+        }
+    }
+
+    fn queue_folder_file(&mut self, cx: &mut Cx) {
+        let Some(page) = &self.folder else {
+            return;
+        };
+        let Some(file) = page.files.get(page.list.selected()) else {
+            return;
+        };
+        let user = page.user.clone();
+        let dir = page.dir.clone();
+        let path = join_remote(&dir, &file.name);
+        let size = file.size;
+        if !self.send(&[
+            "download",
+            &proto::esc(&user),
+            &proto::esc(&path),
+            &size.to_string(),
+            &proto::esc(&dir),
+        ]) {
+            cx.toast("Not connected");
+        }
     }
 
     fn queue_download(&mut self, index: usize, cx: &mut Cx) {
@@ -460,6 +729,9 @@ impl App {
                         // The old tokens die with the old client. The helper
                         // queues the wanted files again; new tokens follow.
                         self.clear_downloads();
+                        self.folder = None;
+                        self.user_page = None;
+                        self.view = View::Search;
                     }
                     "online" => {
                         let was_reconnecting = self.reconnecting;
@@ -495,6 +767,9 @@ impl App {
                         self.mode = Mode::Offline;
                         self.searching = false;
                         self.clear_downloads();
+                        self.folder = None;
+                        self.user_page = None;
+                        self.view = View::Search;
                         if !detail.is_empty() {
                             self.error = detail.clone();
                             if (was_online || was_reconnecting) && !cx.in_front() {
@@ -531,11 +806,13 @@ impl App {
                     "begin" => {
                         self.searching = true;
                         self.found = 0;
+                        self.refresh_search_context();
                     }
                     "done" => {
                         self.searching = false;
                         self.found = field(3).parse().unwrap_or(self.results.len());
                         let found = self.found.max(self.results.len());
+                        self.refresh_search_context();
                         if cx.in_front() {
                             if found == 0 {
                                 cx.sound(Sound::Error);
@@ -569,7 +846,8 @@ impl App {
                 }
                 let right = human_size(size);
                 self.results.push(Hit {
-                    label: format!("{user} · {}", basename(&path)),
+                    label: basename(&path),
+                    note: search_note(&user, &path, bitrate, slots, speed),
                     right,
                     user,
                     path,
@@ -580,6 +858,152 @@ impl App {
                 });
                 self.list.set_len(self.results.len());
                 self.found = self.found.max(self.results.len());
+                self.refresh_search_context();
+            }
+            "browse" => {
+                let user = proto::unesc(&field(1));
+                let Some(page) = self.user_page.as_mut() else {
+                    return false;
+                };
+                if page.user != user {
+                    return false;
+                }
+                match field(2).as_str() {
+                    "begin" => {
+                        page.dirs.clear();
+                        page.loading = true;
+                        page.list.select(0);
+                        page.list.set_len(0);
+                        page.context = "…".into();
+                        return true;
+                    }
+                    "done" => {
+                        page.loading = false;
+                        page.dirs.sort_by_key(|a| a.note.to_lowercase());
+                        page.list.set_len(page.dirs.len());
+                        page.context = format!("{} folders", page.dirs.len());
+                        return true;
+                    }
+                    "error" => {
+                        page.loading = false;
+                        let reason = proto::unesc(&field(3));
+                        page.context = format!("{} folders", page.dirs.len());
+                        cx.toast_tone(
+                            Tone::Warning,
+                            if reason.is_empty() {
+                                "Could not read that share"
+                            } else {
+                                &reason
+                            },
+                        );
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            "bdir" => {
+                let user = proto::unesc(&field(1));
+                let Some(page) = self.user_page.as_mut() else {
+                    return false;
+                };
+                if page.user != user {
+                    return false;
+                }
+                let name = proto::unesc(&field(2));
+                let files: usize = field(3).parse().unwrap_or(0);
+                let bytes: u64 = field(4).parse().unwrap_or(0);
+                page.dirs.push(DirView {
+                    label: basename(&name),
+                    note: display_dir(&name),
+                    right: format!("{files} · {}", human_size(bytes)),
+                    name,
+                });
+                page.list.set_len(page.dirs.len());
+                page.context = format!("{} folders", page.dirs.len());
+                return true;
+            }
+            "folder" => {
+                let user = proto::unesc(&field(1));
+                let dir = proto::unesc(&field(2));
+                let Some(page) = self.folder.as_mut() else {
+                    return false;
+                };
+                if page.user != user {
+                    return false;
+                }
+                match field(3).as_str() {
+                    "begin" => {
+                        let total: usize = field(4).parse().unwrap_or(0);
+                        page.dir = dir.clone();
+                        page.title = basename(&dir);
+                        page.total = total;
+                        page.files.clear();
+                        page.loading = true;
+                        page.list.select(0);
+                        page.list.set_len(0);
+                        page.context = folder_context(&user, total);
+                        return true;
+                    }
+                    "done" => {
+                        page.loading = false;
+                        page.total = field(4)
+                            .parse()
+                            .unwrap_or(page.files.len())
+                            .max(page.files.len());
+                        page.context = folder_context(&user, page.total);
+                        page.list.set_len(page.files.len());
+                        return true;
+                    }
+                    "error" => {
+                        page.loading = false;
+                        let reason = proto::unesc(&field(4));
+                        page.context = folder_context(&user, page.total);
+                        cx.toast_tone(
+                            Tone::Warning,
+                            if reason.is_empty() {
+                                "Could not read that folder"
+                            } else {
+                                &reason
+                            },
+                        );
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            "bfile" => {
+                let user = proto::unesc(&field(1));
+                let dir = proto::unesc(&field(2));
+                let name = proto::unesc(&field(3));
+                let Some(page) = self.folder.as_mut() else {
+                    return false;
+                };
+                if page.user != user {
+                    return false;
+                }
+                if !same_dir(&page.dir, &dir) {
+                    page.dir = dir.clone();
+                    page.title = basename(&dir);
+                }
+                let size: u64 = field(4).parse().unwrap_or(0);
+                let bitrate: u32 = field(5).parse().unwrap_or(0);
+                let duration: u32 = field(6).parse().unwrap_or(0);
+                if page.files.iter().any(|f| f.name == name && f.size == size) {
+                    return false;
+                }
+                page.files.push(FolderFile {
+                    label: name.clone(),
+                    note: quality_note(bitrate, duration),
+                    right: human_size(size),
+                    name,
+                    size,
+                    bitrate,
+                    duration,
+                });
+                page.total = page.total.max(page.files.len());
+                page.list.set_len(page.files.len());
+                page.context = folder_context(&user, page.total);
+                return true;
             }
             "dl" => {
                 let Ok(token) = field(1).parse::<u32>() else {
@@ -694,7 +1118,26 @@ impl App {
 
 impl Page for App {
     fn title(&self) -> &str {
-        "Soulseek"
+        match self.view {
+            View::Folder => self
+                .folder
+                .as_ref()
+                .map_or("Soulseek", |page| page.title.as_str()),
+            View::User => self
+                .user_page
+                .as_ref()
+                .map_or("Soulseek", |page| page.title.as_str()),
+            _ => "Soulseek",
+        }
+    }
+
+    fn context(&self) -> Option<&str> {
+        match self.view {
+            View::Search if !self.search_context.is_empty() => Some(&self.search_context),
+            View::Folder => self.folder.as_ref().map(|page| page.context.as_str()),
+            View::User => self.user_page.as_ref().map(|page| page.context.as_str()),
+            _ => None,
+        }
     }
 
     fn icon(&self) -> &str {
@@ -702,16 +1145,20 @@ impl Page for App {
     }
 
     fn about(&self) -> &str {
-        "Search the Soulseek network, queue downloads and follow them here. \
-         Searches and transfers run in a helper beside the app, so the screen \
-         keeps taking keys while they work and the transfers keep going while \
-         the app is behind another one. If the server drops the session, the \
-         app reconnects and puts the queue back. A finished download posts a \
+        "Search the Soulseek network, browse a user's folders, queue a file \
+         or a whole folder, and follow the transfers here. Searches and \
+         transfers run in a helper beside the app, so the screen keeps taking \
+         keys while they work and the transfers keep going while the app is \
+         behind another one. If the server drops the session, the app \
+         reconnects and puts the queue back. A finished download posts a \
          notice."
     }
 
     fn status(&self) -> Option<(&str, Tone)> {
         match self.mode {
+            Mode::Online if self.view == View::Search && !self.search_count.is_empty() => {
+                Some((&self.search_count, Tone::Info))
+            }
             Mode::Online if self.searching => Some(("search", Tone::Info)),
             Mode::Online => Some(("online", Tone::Ok)),
             Mode::Connecting => Some(("wait", Tone::Info)),
@@ -734,6 +1181,14 @@ impl Page for App {
                     .chip(5, Chip::new("search", "Find").runs(FIND))
                     .chip(6, Chip::new("eraser", "Clear").runs(CLEAR_FINISHED))
                     .chip(7, Chip::new("x", "Stop").runs(CANCEL).danger()),
+                View::Folder => Bars::top()
+                    .chip(5, Chip::new("search", "Find").runs(FIND))
+                    .chip(6, Chip::new("download", "Loads").runs(DOWNLOADS))
+                    .chip(7, Chip::new("download", "Get").runs(GET_FOLDER)),
+                View::User => Bars::top()
+                    .chip(5, Chip::new("search", "Find").runs(FIND))
+                    .chip(6, Chip::new("download", "Loads").runs(DOWNLOADS))
+                    .chip(7, Chip::new("download", "Get").runs(GET_FOLDER)),
                 View::Search if self.editing => {
                     Bars::top().hints([("Esc", "results"), ("Enter", "search")])
                 }
@@ -772,7 +1227,11 @@ impl Page for App {
                 c.add(Command::action(CONNECT, "Connect").keys("g"));
                 c.add(Command::action(ACCOUNT, "Account").keys("a").opens());
                 c.group("Settings");
-                c.add(Command::action(FOLDER, "Download folder").keys("p").opens());
+                c.add(
+                    Command::action(FOLDER, "Download location")
+                        .keys("p")
+                        .opens(),
+                );
             }
             Mode::Online => match self.view {
                 View::Search => {
@@ -780,17 +1239,43 @@ impl Page for App {
                     c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
                     c.add(Command::action(AGAIN, "Search again").keys("r"));
                     c.add(Command::action(CLEAR_RESULTS, "Clear results").keys("e"));
+                    if self.selected_hit().is_some() {
+                        c.group("Folder");
+                        c.add(Command::action(OPEN_FOLDER, "Open folder"));
+                        c.add(Command::action(GET_FOLDER, "Download folder"));
+                        c.group("User");
+                        c.add(Command::action(BROWSE_USER, "Browse user's folders"));
+                    }
                 }
                 View::Downloads => {
                     c.add(Command::action(FIND, "Search").keys("s").opens());
                     c.add(Command::action(CANCEL, "Stop transfer").keys("Del"));
                     c.add(Command::action(CLEAR_FINISHED, "Clear finished").keys("Bksp"));
                 }
+                View::Folder => {
+                    c.add(Command::action(FIND, "Search").keys("s").opens());
+                    c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
+                    c.group("Folder");
+                    c.add(Command::action(GET_FOLDER, "Download folder"));
+                    c.group("User");
+                    c.add(Command::action(BROWSE_USER, "Browse user's folders"));
+                }
+                View::User => {
+                    c.add(Command::action(FIND, "Search").keys("s").opens());
+                    c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
+                    c.group("Folder");
+                    c.add(Command::action(OPEN_FOLDER, "Open folder"));
+                    c.add(Command::action(GET_FOLDER, "Download folder"));
+                }
             },
         }
         if self.mode == Mode::Online {
             c.group("Account");
-            c.add(Command::action(FOLDER, "Download folder").keys("p").opens());
+            c.add(
+                Command::action(FOLDER, "Download location")
+                    .keys("p")
+                    .opens(),
+            );
             c.add(Command::action(LOGOUT, "Log out").keys("L"));
         }
     }
@@ -865,6 +1350,20 @@ impl Page for App {
                             self.enter_transfer(cx);
                         }
                     }
+                    View::Folder => {
+                        if let Some(page) = self.folder.as_mut()
+                            && let Some(Action::Open(_)) = page.list.key(key)
+                        {
+                            self.queue_folder_file(cx);
+                        }
+                    }
+                    View::User => {
+                        if let Some(page) = self.user_page.as_mut()
+                            && let Some(Action::Open(_)) = page.list.key(key)
+                        {
+                            self.open_user_folder(cx);
+                        }
+                    }
                 }
             }
         }
@@ -909,6 +1408,14 @@ impl Page for App {
                 self.send(&["clear"]);
             }
             CANCEL => self.ask_cancel(cx),
+            OPEN_FOLDER => match self.view {
+                View::Search => self.open_selected_folder(cx),
+                View::User => self.open_user_folder(cx),
+                _ => {}
+            },
+
+            GET_FOLDER => self.download_selected_folder(cx),
+            BROWSE_USER => self.browse_selected_user(cx),
             LOGOUT => self.logout(cx),
             FOLDER if matches!(self.mode, Mode::Online | Mode::Offline) => {
                 self.show_folder_dialog(cx);
@@ -956,6 +1463,17 @@ impl Page for App {
                     self.view = View::Search;
                     return false;
                 }
+                if self.view == View::Folder {
+                    let from_user = self.folder.as_ref().is_some_and(|page| page.from_user);
+                    self.folder = None;
+                    self.view = if from_user { View::User } else { View::Search };
+                    return false;
+                }
+                if self.view == View::User {
+                    self.user_page = None;
+                    self.view = View::Search;
+                    return false;
+                }
                 if self.editing {
                     self.editing = false;
                     return false;
@@ -974,7 +1492,7 @@ impl Page for App {
     fn can_back(&self) -> bool {
         match self.mode {
             Mode::Online => {
-                self.view == View::Downloads
+                matches!(self.view, View::Downloads | View::Folder | View::User)
                     || self.editing
                     || !self.search_query.is_empty()
                     || !self.results.is_empty()
@@ -1019,6 +1537,9 @@ impl Page for App {
             self.side = None;
             if self.mode == Mode::Online || self.mode == Mode::Connecting {
                 self.mode = Mode::Offline;
+                self.folder = None;
+                self.user_page = None;
+                self.view = View::Search;
                 self.error = match code {
                     Some(code) => format!("Network helper stopped ({code})"),
                     None => "Network helper stopped".into(),
@@ -1078,6 +1599,36 @@ impl Page for App {
                 }
                 out
             }
+            View::Folder => {
+                let Some(page) = self.folder.as_ref() else {
+                    return Vec::new();
+                };
+                let Some(file) = page.files.get(page.list.selected()) else {
+                    return Vec::new();
+                };
+                let mut out = vec![
+                    ("File", join_remote(&page.dir, &file.name)),
+                    ("User", page.user.clone()),
+                    ("Folder", page.dir.clone()),
+                    ("Size", human_size(file.size)),
+                ];
+                if file.bitrate > 0 {
+                    out.push(("Bitrate", format!("{} kbps", file.bitrate)));
+                }
+                if file.duration > 0 {
+                    out.push(("Duration", format_duration(file.duration)));
+                }
+                out
+            }
+            View::User => {
+                let Some(page) = self.user_page.as_ref() else {
+                    return Vec::new();
+                };
+                let Some(dir) = page.dirs.get(page.list.selected()) else {
+                    return Vec::new();
+                };
+                vec![("Folder", dir.name.clone()), ("User", page.user.clone())]
+            }
         }
     }
 
@@ -1111,6 +1662,8 @@ impl Page for App {
             Mode::Online => match self.view {
                 View::Search => self.draw_search(ui),
                 View::Downloads => self.draw_downloads(ui),
+                View::Folder => self.draw_folder(ui),
+                View::User => self.draw_user(ui),
             },
         }
     }
@@ -1121,8 +1674,6 @@ impl App {
         if self.editing {
             ui.field(&self.query, "Search", true);
             ui.note("Enter to search · Esc to the results");
-        } else {
-            ui.note(&self.search_line());
         }
         if self.results.is_empty() {
             if self.searching {
@@ -1135,23 +1686,9 @@ impl App {
         let rows: Vec<Row> = self
             .results
             .iter()
-            .map(|hit| Row::info(&hit.label, &hit.right).plain())
+            .map(|hit| Row::info(&hit.label, &hit.right).note(&hit.note))
             .collect();
         ui.list(&self.list, &rows);
-    }
-
-    fn search_line(&self) -> String {
-        let shown = self.results.len();
-        let total = self.found.max(shown);
-        if self.searching {
-            format!("\"{}\" · {} found so far", self.search_query, total)
-        } else if self.search_query.is_empty() {
-            "Press 5 or Enter a query".into()
-        } else if total > shown {
-            format!("\"{}\" · {shown} shown of {total}", self.search_query)
-        } else {
-            format!("\"{}\" · {shown} results", self.search_query)
-        }
     }
 
     fn draw_downloads(&self, ui: &mut Ui) {
@@ -1180,6 +1717,54 @@ impl App {
             .map(|dl| Row::tag(&dl.label, &dl.tag, dl.tone).plain())
             .collect();
         ui.list(&self.dl_list, &rows);
+    }
+
+    fn draw_folder(&self, ui: &mut Ui) {
+        let Some(page) = self.folder.as_ref() else {
+            ui.message("music", "No folder");
+            return;
+        };
+        if page.files.is_empty() {
+            ui.message(
+                if page.loading { "loader" } else { "folder" },
+                if page.loading {
+                    "Reading folder…"
+                } else {
+                    "No files in this folder"
+                },
+            );
+            return;
+        }
+        let rows: Vec<Row> = page
+            .files
+            .iter()
+            .map(|file| Row::info(&file.label, &file.right).note(&file.note))
+            .collect();
+        ui.list(&page.list, &rows);
+    }
+
+    fn draw_user(&self, ui: &mut Ui) {
+        let Some(page) = self.user_page.as_ref() else {
+            ui.message("user", "No user");
+            return;
+        };
+        if page.dirs.is_empty() {
+            ui.message(
+                if page.loading { "loader" } else { "folder" },
+                if page.loading {
+                    "Reading shares…"
+                } else {
+                    "No folders in this share"
+                },
+            );
+            return;
+        }
+        let rows: Vec<Row> = page
+            .dirs
+            .iter()
+            .map(|dir| Row::info(&dir.label, &dir.right).note(&dir.note))
+            .collect();
+        ui.list(&page.list, &rows);
     }
 }
 
@@ -1212,6 +1797,91 @@ fn basename(path: &str) -> String {
         .find(|p| !p.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rfind(['\\', '/'])
+        .map_or("", |i| path.get(..i).unwrap_or(""))
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string();
+    }
+    if dir.ends_with(['\\', '/']) {
+        return format!("{dir}{name}");
+    }
+    let sep = if dir.contains('\\') {
+        '\\'
+    } else if dir.contains('/') {
+        '/'
+    } else {
+        '\\'
+    };
+    format!("{dir}{sep}{name}")
+}
+
+/// A share path without its `@@alias` root, for the second row of a folder:
+/// the user is already in the bar, so only the path below their share helps.
+fn display_dir(path: &str) -> String {
+    let mut parts = path
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .peekable();
+    if parts.peek().is_some_and(|part| part.starts_with("@@")) {
+        parts.next();
+    }
+    parts.collect::<Vec<_>>().join("/")
+}
+
+fn search_note(user: &str, path: &str, bitrate: u32, slots: u8, speed: u32) -> String {
+    let folder = basename(parent_dir(path));
+    let mut parts = vec![user.to_string()];
+    if !folder.is_empty() {
+        parts.push(folder);
+    }
+    if bitrate > 0 {
+        parts.push(format!("{bitrate}k"));
+    }
+    if slots > 0 {
+        parts.push(format!("{slots} free"));
+    }
+    if speed > 0 {
+        parts.push(format!("{}/s", human_size(speed.into())));
+    }
+    parts.join(" · ")
+}
+
+fn quality_note(bitrate: u32, duration: u32) -> String {
+    let mut parts = Vec::new();
+    if bitrate > 0 {
+        parts.push(format!("{bitrate} kbps"));
+    }
+    if duration > 0 {
+        parts.push(format_duration(duration));
+    }
+    parts.join(" · ")
+}
+
+fn format_duration(seconds: u32) -> String {
+    let minutes = seconds / 60;
+    let seconds = seconds % 60;
+    format!("{minutes}:{seconds:02}")
+}
+
+fn folder_context(user: &str, files: usize) -> String {
+    if files == 0 {
+        user.to_string()
+    } else {
+        format!("{user} · {files}")
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1324,7 +1994,8 @@ mod tests {
         app.found = 8;
         app.editing = false;
         app.results.push(Hit {
-            label: "Aphex Twin · Xtal.flac".into(),
+            label: "Xtal.flac".into(),
+            note: "Aphex Twin · Music · 1411k · 1 free · 1.2 MB/s".into(),
             right: "48.2 MB".into(),
             user: "Aphex Twin".into(),
             path: "@@abc\\Music\\Xtal.flac".into(),
@@ -1334,7 +2005,8 @@ mod tests {
             speed: 1_200_000,
         });
         app.results.push(Hit {
-            label: "A very long user name · a very long track name that must elide.flac".into(),
+            label: "a very long track name that must elide.flac".into(),
+            note: "A very long user name · Music · 320k".into(),
             right: "8.9 MB".into(),
             user: "A very long user name".into(),
             path: "@@abc\\Music\\long.flac".into(),
@@ -1344,6 +2016,77 @@ mod tests {
             speed: 0,
         });
         app.list.set_len(app.results.len());
+        app
+    }
+
+    fn online_folder() -> App {
+        let mut app = App::new();
+        app.mode = Mode::Online;
+        app.view = View::Folder;
+        app.editing = false;
+        let mut list = List::stopping();
+        list.set_len(2);
+        app.folder = Some(FolderPage {
+            user: "Aphex Twin".into(),
+            dir: "@@abc\\Music\\Selected Ambient Works".into(),
+            title: "Selected Ambient Works".into(),
+            context: "Aphex Twin · 2".into(),
+            files: vec![
+                FolderFile {
+                    label: "Xtal.flac".into(),
+                    note: "1411 kbps · 4:53".into(),
+                    right: "48.2 MB".into(),
+                    name: "Xtal.flac".into(),
+                    size: 48_200_000,
+                    bitrate: 1411,
+                    duration: 293,
+                },
+                FolderFile {
+                    label: "Tha.flac".into(),
+                    note: "1411 kbps · 9:01".into(),
+                    right: "12.1 MB".into(),
+                    name: "Tha.flac".into(),
+                    size: 12_100_000,
+                    bitrate: 1411,
+                    duration: 541,
+                },
+            ],
+            total: 2,
+            loading: false,
+            list,
+            from_user: false,
+        });
+        app
+    }
+
+    fn online_user() -> App {
+        let mut app = App::new();
+        app.mode = Mode::Online;
+        app.view = View::User;
+        app.editing = false;
+        let mut list = List::stopping();
+        list.set_len(2);
+        app.user_page = Some(UserPage {
+            user: "Aphex Twin".into(),
+            title: "Aphex Twin".into(),
+            context: "2 folders".into(),
+            dirs: vec![
+                DirView {
+                    label: "Selected Ambient Works".into(),
+                    note: "Music/Selected Ambient Works".into(),
+                    right: "23 · 1.4 GB".into(),
+                    name: "@@abc\\Music\\Selected Ambient Works".into(),
+                },
+                DirView {
+                    label: "Classics".into(),
+                    note: "Music/Classics".into(),
+                    right: "14 · 810 MB".into(),
+                    name: "@@abc\\Music\\Classics".into(),
+                },
+            ],
+            loading: false,
+            list,
+        });
         app
     }
 
@@ -1583,5 +2326,32 @@ mod tests {
             d.keys("wait 100");
             assert!(d.lint().is_empty(), "{w}x{h}: {:?}", d.lint());
         }
+    }
+
+    #[test]
+    fn the_folder_and_user_pages_keep_the_design_lint_clean() {
+        for (w, h) in [(320, 170), (320, 240)] {
+            let mut d = Driver::sized(Demo(online_folder()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "folder {w}x{h}: {:?}", d.lint());
+
+            let mut d = Driver::sized(Demo(online_user()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "user {w}x{h}: {:?}", d.lint());
+        }
+    }
+
+    #[test]
+    fn a_folder_row_shows_the_name_and_the_quality() {
+        assert_eq!(
+            quality_note(320, 245),
+            "320 kbps · 4:05",
+            "quality and time read as one line"
+        );
+        assert_eq!(display_dir("@@abc\\Music\\Album"), "Music/Album");
+        assert_eq!(
+            search_note("Amy", "@@abc\\Music\\Album\\Song.flac", 320, 2, 1_200_000),
+            "Amy · Album · 320k · 2 free · 1.2 MB/s"
+        );
     }
 }
