@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 const KEY_USER: &str = "soulseek.username";
 const KEY_DIR: &str = "soulseek.download_dir";
+const KEY_HISTORY: &str = "soulseek.search_history";
 const KEYRING_SERVICE: &str = "cpz-soulseek";
 
 // Menu commands. Ids stay below 0xffff_fff0, as the SDK asks.
@@ -38,10 +39,16 @@ const STOP_CONNECT: u32 = 12;
 const OPEN_FOLDER: u32 = 13;
 const GET_FOLDER: u32 = 14;
 const BROWSE_USER: u32 = 15;
+const DOWNLOAD_FILE: u32 = 16;
+const CANCEL_ALL: u32 = 17;
+const REMOVE_HISTORY: u32 = 18;
+const CLEAR_HISTORY: u32 = 19;
 const CANCEL_DIALOG: u32 = 20;
 const FOLDER_DIALOG: u32 = 21;
+const CANCEL_ALL_DIALOG: u32 = 22;
 
 const MAX_RESULTS: usize = 500;
+const MAX_HISTORY: usize = 20;
 
 /// The sidecar's two fd names. The ring is unused but the SDK's sidecar
 /// hands one to every helper; one pixel of it is enough.
@@ -68,6 +75,7 @@ enum View {
     Downloads,
     Folder,
     User,
+    History,
 }
 
 struct Hit {
@@ -123,6 +131,7 @@ struct UserPage {
 struct DlView {
     token: u32,
     label: String,
+    meta: String,
     tag: String,
     tone: Tone,
     state: String,
@@ -156,9 +165,15 @@ struct App {
     found: usize,
     folder: Option<FolderPage>,
     user_page: Option<UserPage>,
+    history: Vec<String>,
+    history_list: List,
+    history_context: String,
+    history_back_editing: bool,
     downloads: HashMap<u32, DlView>,
     order: Vec<u32>,
     dl_list: List,
+    downloads_back: Option<(View, bool)>,
+    downloads_context: String,
     side: Option<Sidecar>,
     watch: Option<Watch>,
     download_dir: PathBuf,
@@ -187,9 +202,15 @@ impl App {
             found: 0,
             folder: None,
             user_page: None,
+            history: Vec::new(),
+            history_list: List::stopping(),
+            history_context: String::new(),
+            history_back_editing: false,
             downloads: HashMap::new(),
             order: Vec::new(),
             dl_list: List::stopping(),
+            downloads_back: None,
+            downloads_context: String::new(),
             side: None,
             watch: None,
             download_dir: PathBuf::new(),
@@ -343,6 +364,7 @@ impl App {
         self.clear_results();
         self.folder = None;
         self.user_page = None;
+        self.downloads_back = None;
         self.view = View::Search;
         self.query = TextField::new();
         let _ = cx;
@@ -377,6 +399,8 @@ impl App {
             self.search_context.clear();
             self.search_count.clear();
             cx.toast("Not connected");
+        } else {
+            self.remember_query(&query, cx);
         }
     }
 
@@ -414,10 +438,88 @@ impl App {
         };
     }
 
+    fn save_history(&mut self, cx: &mut Cx) {
+        cx.settings()
+            .set_str(KEY_HISTORY, &encode_history(&self.history));
+        self.history_context = if self.history.is_empty() {
+            "empty".into()
+        } else {
+            format!("{} saved", self.history.len())
+        };
+    }
+
+    fn remember_query(&mut self, query: &str, cx: &mut Cx) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        self.history.retain(|old| !old.eq_ignore_ascii_case(query));
+        self.history.insert(0, query.to_string());
+        self.history.truncate(MAX_HISTORY);
+        self.history_list.set_len(self.history.len());
+        self.save_history(cx);
+    }
+
+    fn open_history(&mut self) {
+        self.history_back_editing = self.editing;
+        self.view = View::History;
+        self.editing = false;
+        self.history_list.select(0);
+        self.history_list.set_len(self.history.len());
+    }
+
+    fn repeat_history(&mut self, cx: &mut Cx) {
+        let Some(query) = self.history.get(self.history_list.selected()).cloned() else {
+            return;
+        };
+        if self.searching {
+            cx.toast("A search is already running");
+            return;
+        }
+        self.query.set(&query);
+        self.view = View::Search;
+        self.editing = false;
+        self.start_search(cx);
+    }
+
+    fn remove_history(&mut self, cx: &mut Cx) {
+        let index = self.history_list.selected();
+        if index >= self.history.len() {
+            return;
+        }
+        self.history.remove(index);
+        self.history_list.set_len(self.history.len());
+        self.save_history(cx);
+    }
+
+    fn clear_history(&mut self, cx: &mut Cx) {
+        self.history.clear();
+        self.history_list.select(0);
+        self.history_list.set_len(0);
+        self.save_history(cx);
+    }
+
     fn clear_downloads(&mut self) {
         self.downloads.clear();
         self.order.clear();
         self.dl_list.select(0);
+        self.refresh_download_context();
+    }
+
+    fn refresh_download_context(&mut self) {
+        let total = self.order.len();
+        let active = self
+            .downloads
+            .values()
+            .filter(|d| !is_terminal(&d.state))
+            .count();
+        self.downloads_context = if total == 0 {
+            String::new()
+        } else if active == 0 {
+            format!("{total} finished")
+        } else {
+            format!("{active} active")
+        };
     }
 
     fn selected_hit(&self) -> Option<&Hit> {
@@ -495,7 +597,7 @@ impl App {
             View::Search => self.selected_hit().map(|h| h.user.clone()),
             View::Folder => self.folder.as_ref().map(|f| f.user.clone()),
             View::User => self.user_page.as_ref().map(|u| u.user.clone()),
-            View::Downloads => None,
+            View::Downloads | View::History => None,
         }
         .unwrap_or_default();
         if user.is_empty() {
@@ -565,7 +667,7 @@ impl App {
                     .get(u.list.selected())
                     .map(|d| (u.user.clone(), d.name.clone()))
             }),
-            View::Downloads => None,
+            View::Downloads | View::History => None,
         }
         .filter(|(_, dir)| !dir.is_empty())
     }
@@ -596,15 +698,19 @@ impl App {
         };
         let user = page.user.clone();
         let dir = page.dir.clone();
-        let path = join_remote(&dir, &file.name);
+        let name = file.name.clone();
+        let label = file.label.clone();
         let size = file.size;
-        if !self.send(&[
-            "download",
+        let sent = self.send(&[
+            "download_file",
             &proto::esc(&user),
-            &proto::esc(&path),
-            &size.to_string(),
             &proto::esc(&dir),
-        ]) {
+            &proto::esc(&name),
+            &size.to_string(),
+        ]);
+        if sent {
+            cx.toast(&format!("Queuing {label}"));
+        } else {
             cx.toast("Not connected");
         }
     }
@@ -680,11 +786,35 @@ impl App {
         );
     }
 
+    fn ask_cancel_all(&mut self, cx: &mut Cx) {
+        let active = self
+            .downloads
+            .values()
+            .filter(|d| !is_terminal(&d.state))
+            .count();
+        if active == 0 {
+            cx.toast("Nothing is waiting");
+            return;
+        }
+        let line = if active == 1 {
+            "1 transfer — delete its part files?".to_string()
+        } else {
+            format!("{active} transfers — delete their part files?")
+        };
+        cx.ask(
+            CANCEL_ALL_DIALOG,
+            Dialog::confirm("Cancel all transfers", &line)
+                .danger()
+                .yes("stop")
+                .no("keep"),
+        );
+    }
+
     fn show_folder_dialog(&mut self, cx: &mut Cx) {
         let dir = self.download_dir.to_string_lossy().into_owned();
         cx.ask(
             FOLDER_DIALOG,
-            Dialog::text("Download folder", "/home/you/Music")
+            Dialog::text("Download location", "/home/you/Music")
                 .value(&dir)
                 .yes("save"),
         );
@@ -731,6 +861,7 @@ impl App {
                         self.clear_downloads();
                         self.folder = None;
                         self.user_page = None;
+                        self.downloads_back = None;
                         self.view = View::Search;
                     }
                     "online" => {
@@ -769,6 +900,7 @@ impl App {
                         self.clear_downloads();
                         self.folder = None;
                         self.user_page = None;
+                        self.downloads_back = None;
                         self.view = View::Search;
                         if !detail.is_empty() {
                             self.error = detail.clone();
@@ -1018,13 +1150,15 @@ impl App {
                 let note = proto::unesc(&field(8));
                 let previous = self.downloads.get(&token).map(|d| d.state.clone());
                 let (tag, tone) = transfer_tag(&state, bytes, total);
-                let label = format!("{user} · {}", basename(&path));
+                let label = basename(&path);
+                let meta = transfer_meta(&user, &state, bytes, total, speed, &note);
                 let is_new = previous.is_none();
                 self.downloads.insert(
                     token,
                     DlView {
                         token,
                         label,
+                        meta,
                         tag,
                         tone,
                         state: state.clone(),
@@ -1040,6 +1174,7 @@ impl App {
                     self.order.push(token);
                     self.dl_list.set_len(self.order.len());
                 }
+                self.refresh_download_context();
                 if let Some(previous) = previous {
                     let name = self
                         .downloads
@@ -1098,6 +1233,7 @@ impl App {
                 self.downloads.remove(&token);
                 self.order.retain(|t| *t != token);
                 self.dl_list.set_len(self.order.len());
+                self.refresh_download_context();
                 return true;
             }
             "dls_clear" => {
@@ -1136,6 +1272,8 @@ impl Page for App {
             View::Search if !self.search_context.is_empty() => Some(&self.search_context),
             View::Folder => self.folder.as_ref().map(|page| page.context.as_str()),
             View::User => self.user_page.as_ref().map(|page| page.context.as_str()),
+            View::Downloads if !self.downloads_context.is_empty() => Some(&self.downloads_context),
+            View::History if !self.history_context.is_empty() => Some(&self.history_context),
             _ => None,
         }
     }
@@ -1182,13 +1320,20 @@ impl Page for App {
                     .chip(6, Chip::new("eraser", "Clear").runs(CLEAR_FINISHED))
                     .chip(7, Chip::new("x", "Stop").runs(CANCEL).danger()),
                 View::Folder => Bars::top()
-                    .chip(5, Chip::new("search", "Find").runs(FIND))
+                    .chip(5, Chip::new("download", "File").runs(DOWNLOAD_FILE))
                     .chip(6, Chip::new("download", "Loads").runs(DOWNLOADS))
-                    .chip(7, Chip::new("download", "Get").runs(GET_FOLDER)),
+                    .chip(7, Chip::new("download", "All").runs(GET_FOLDER)),
                 View::User => Bars::top()
                     .chip(5, Chip::new("search", "Find").runs(FIND))
                     .chip(6, Chip::new("download", "Loads").runs(DOWNLOADS))
                     .chip(7, Chip::new("download", "Get").runs(GET_FOLDER)),
+                View::History => Bars::top()
+                    .chip(5, Chip::new("search", "Find").runs(FIND))
+                    .chip(6, Chip::new("download", "Loads").runs(DOWNLOADS))
+                    .chip(
+                        7,
+                        Chip::new("trash-2", "Delete").runs(REMOVE_HISTORY).danger(),
+                    ),
                 View::Search if self.editing => {
                     Bars::top().hints([("Esc", "results"), ("Enter", "search")])
                 }
@@ -1201,7 +1346,7 @@ impl Page for App {
                         if self.searching {
                             Chip::new("x", "Stop").runs(STOP).danger()
                         } else {
-                            Chip::new("rotate-cw", "Again").runs(AGAIN)
+                            Chip::new("clock", "History").runs(AGAIN)
                         },
                     );
                     bars
@@ -1237,7 +1382,7 @@ impl Page for App {
                 View::Search => {
                     c.add(Command::action(FIND, "Find").keys("s").opens());
                     c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
-                    c.add(Command::action(AGAIN, "Search again").keys("r"));
+                    c.add(Command::action(AGAIN, "Search history").keys("r"));
                     c.add(Command::action(CLEAR_RESULTS, "Clear results").keys("e"));
                     if self.selected_hit().is_some() {
                         c.group("Folder");
@@ -1250,12 +1395,14 @@ impl Page for App {
                 View::Downloads => {
                     c.add(Command::action(FIND, "Search").keys("s").opens());
                     c.add(Command::action(CANCEL, "Stop transfer").keys("Del"));
+                    c.add(Command::action(CANCEL_ALL, "Cancel all transfers"));
                     c.add(Command::action(CLEAR_FINISHED, "Clear finished").keys("Bksp"));
                 }
                 View::Folder => {
                     c.add(Command::action(FIND, "Search").keys("s").opens());
                     c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
                     c.group("Folder");
+                    c.add(Command::action(DOWNLOAD_FILE, "Download file"));
                     c.add(Command::action(GET_FOLDER, "Download folder"));
                     c.group("User");
                     c.add(Command::action(BROWSE_USER, "Browse user's folders"));
@@ -1266,6 +1413,12 @@ impl Page for App {
                     c.group("Folder");
                     c.add(Command::action(OPEN_FOLDER, "Open folder"));
                     c.add(Command::action(GET_FOLDER, "Download folder"));
+                }
+                View::History => {
+                    c.add(Command::action(FIND, "Search").keys("s").opens());
+                    c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
+                    c.add(Command::action(REMOVE_HISTORY, "Remove query").keys("Del"));
+                    c.add(Command::action(CLEAR_HISTORY, "Clear history").confirm());
                 }
             },
         }
@@ -1296,6 +1449,13 @@ impl Page for App {
                     .join("Downloads/Soulseek")
             });
         let _ = std::fs::create_dir_all(&self.download_dir);
+        self.history = decode_history(cx.settings().get_str(KEY_HISTORY).unwrap_or(""));
+        self.history_list.set_len(self.history.len());
+        self.history_context = if self.history.is_empty() {
+            "empty".into()
+        } else {
+            format!("{} saved", self.history.len())
+        };
 
         let mut keyring = Keyring::connect();
         if !self.username.is_empty()
@@ -1364,6 +1524,13 @@ impl Page for App {
                             self.open_user_folder(cx);
                         }
                     }
+                    View::History => {
+                        if key == Key::Delete {
+                            self.remove_history(cx);
+                        } else if let Some(Action::Open(_)) = self.history_list.key(key) {
+                            self.repeat_history(cx);
+                        }
+                    }
                 }
             }
         }
@@ -1385,13 +1552,16 @@ impl Page for App {
             }
             DOWNLOADS => {
                 if self.mode == Mode::Online {
+                    if self.view != View::Downloads {
+                        self.downloads_back = Some((self.view, self.editing));
+                    }
                     self.view = View::Downloads;
                     self.editing = false;
                 }
             }
             AGAIN => {
                 if self.mode == Mode::Online {
-                    self.start_search(cx);
+                    self.open_history();
                 }
             }
             STOP => {
@@ -1408,6 +1578,9 @@ impl Page for App {
                 self.send(&["clear"]);
             }
             CANCEL => self.ask_cancel(cx),
+            CANCEL_ALL => self.ask_cancel_all(cx),
+            REMOVE_HISTORY => self.remove_history(cx),
+            CLEAR_HISTORY => self.clear_history(cx),
             OPEN_FOLDER => match self.view {
                 View::Search => self.open_selected_folder(cx),
                 View::User => self.open_user_folder(cx),
@@ -1415,6 +1588,7 @@ impl Page for App {
             },
 
             GET_FOLDER => self.download_selected_folder(cx),
+            DOWNLOAD_FILE => self.queue_folder_file(cx),
             BROWSE_USER => self.browse_selected_user(cx),
             LOGOUT => self.logout(cx),
             FOLDER if matches!(self.mode, Mode::Online | Mode::Offline) => {
@@ -1436,6 +1610,11 @@ impl Page for App {
                 }
             }
             (CANCEL_DIALOG, _) => self.pending_cancel = None,
+            (CANCEL_ALL_DIALOG, Answer::Yes(_)) => {
+                if !self.send(&["cancel_all"]) {
+                    cx.toast("Not connected");
+                }
+            }
             (FOLDER_DIALOG, Answer::Yes(path)) => self.set_folder(&path, cx),
             _ => {}
         }
@@ -1460,7 +1639,15 @@ impl Page for App {
             Mode::Offline => true,
             Mode::Online => {
                 if self.view == View::Downloads {
-                    self.view = View::Search;
+                    let (view, editing) =
+                        self.downloads_back.take().unwrap_or((View::Search, false));
+                    self.view = match view {
+                        View::Folder if self.folder.is_some() => View::Folder,
+                        View::User if self.user_page.is_some() => View::User,
+                        View::History => View::History,
+                        _ => View::Search,
+                    };
+                    self.editing = editing && self.view == View::Search;
                     return false;
                 }
                 if self.view == View::Folder {
@@ -1472,6 +1659,11 @@ impl Page for App {
                 if self.view == View::User {
                     self.user_page = None;
                     self.view = View::Search;
+                    return false;
+                }
+                if self.view == View::History {
+                    self.view = View::Search;
+                    self.editing = self.history_back_editing;
                     return false;
                 }
                 if self.editing {
@@ -1492,8 +1684,10 @@ impl Page for App {
     fn can_back(&self) -> bool {
         match self.mode {
             Mode::Online => {
-                matches!(self.view, View::Downloads | View::Folder | View::User)
-                    || self.editing
+                matches!(
+                    self.view,
+                    View::Downloads | View::Folder | View::User | View::History
+                ) || self.editing
                     || !self.search_query.is_empty()
                     || !self.results.is_empty()
             }
@@ -1539,6 +1733,7 @@ impl Page for App {
                 self.mode = Mode::Offline;
                 self.folder = None;
                 self.user_page = None;
+                self.downloads_back = None;
                 self.view = View::Search;
                 self.error = match code {
                     Some(code) => format!("Network helper stopped ({code})"),
@@ -1629,6 +1824,7 @@ impl Page for App {
                 };
                 vec![("Folder", dir.name.clone()), ("User", page.user.clone())]
             }
+            View::History => Vec::new(),
         }
     }
 
@@ -1664,6 +1860,7 @@ impl Page for App {
                 View::Downloads => self.draw_downloads(ui),
                 View::Folder => self.draw_folder(ui),
                 View::User => self.draw_user(ui),
+                View::History => self.draw_history(ui),
             },
         }
     }
@@ -1692,20 +1889,6 @@ impl App {
     }
 
     fn draw_downloads(&self, ui: &mut Ui) {
-        let active = self
-            .downloads
-            .values()
-            .filter(|d| !is_terminal(&d.state))
-            .count();
-        ui.note(&format!(
-            "{} {} · {active} active",
-            self.order.len(),
-            if self.order.len() == 1 {
-                "transfer"
-            } else {
-                "transfers"
-            }
-        ));
         if self.order.is_empty() {
             ui.message("download", "No transfers");
             return;
@@ -1714,7 +1897,7 @@ impl App {
             .order
             .iter()
             .filter_map(|token| self.downloads.get(token))
-            .map(|dl| Row::tag(&dl.label, &dl.tag, dl.tone).plain())
+            .map(|dl| Row::tag(&dl.label, &dl.tag, dl.tone).note(&dl.meta))
             .collect();
         ui.list(&self.dl_list, &rows);
     }
@@ -1741,6 +1924,25 @@ impl App {
             .map(|file| Row::info(&file.label, &file.right).note(&file.note))
             .collect();
         ui.list(&page.list, &rows);
+    }
+
+    fn draw_history(&self, ui: &mut Ui) {
+        if self.history.is_empty() {
+            ui.message("clock", "No saved searches");
+            return;
+        }
+        let rows: Vec<Row> = self
+            .history
+            .iter()
+            .map(|query| {
+                if query.to_lowercase() == self.search_query.to_lowercase() {
+                    Row::info(query, "current")
+                } else {
+                    Row::text(query)
+                }
+            })
+            .collect();
+        ui.list(&self.history_list, &rows);
     }
 
     fn draw_user(&self, ui: &mut Ui) {
@@ -1772,6 +1974,45 @@ fn is_terminal(state: &str) -> bool {
     matches!(state, "done" | "cancelled" | "failed" | "timeout")
 }
 
+fn transfer_meta(
+    user: &str,
+    state: &str,
+    bytes: u64,
+    total: u64,
+    speed: u64,
+    note: &str,
+) -> String {
+    let mut parts = vec![user.to_string()];
+    match state {
+        "active" => {
+            if speed > 0 {
+                parts.push(format!("{}/s", human_size(speed)));
+            }
+            parts.push(format!("{} of {}", human_size(bytes), human_size(total)));
+        }
+        "queued" => parts.push(if note.is_empty() {
+            "queued".into()
+        } else {
+            note.to_string()
+        }),
+        "paused" => parts.push("paused".into()),
+        "done" => parts.push(human_size(total)),
+        "cancelled" => parts.push("stopped".into()),
+        "failed" | "timeout" => {
+            parts.push(if state == "timeout" {
+                "timeout".into()
+            } else {
+                "failed".into()
+            });
+            if !note.is_empty() {
+                parts.push(note.to_string());
+            }
+        }
+        _ => parts.push(state.to_string()),
+    }
+    parts.join(" · ")
+}
+
 fn transfer_tag(state: &str, bytes: u64, total: u64) -> (String, Tone) {
     match state {
         "active" => {
@@ -1797,6 +2038,22 @@ fn basename(path: &str) -> String {
         .find(|p| !p.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+fn decode_history(text: &str) -> Vec<String> {
+    text.split('\n')
+        .map(proto::unesc)
+        .filter(|query| !query.is_empty())
+        .take(MAX_HISTORY)
+        .collect()
+}
+
+fn encode_history(history: &[String]) -> String {
+    history
+        .iter()
+        .map(|query| proto::esc(query))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parent_dir(path: &str) -> &str {
@@ -2090,6 +2347,17 @@ mod tests {
         app
     }
 
+    fn online_history() -> App {
+        let mut app = App::new();
+        app.mode = Mode::Online;
+        app.view = View::History;
+        app.editing = false;
+        app.history = vec!["ambient".into(), "aphex twin".into(), "burial".into()];
+        app.history_context = "3 saved".into();
+        app.history_list.set_len(app.history.len());
+        app
+    }
+
     fn online_downloads() -> App {
         let mut app = App::new();
         app.mode = Mode::Online;
@@ -2101,7 +2369,8 @@ mod tests {
             token,
             DlView {
                 token,
-                label: "Aphex Twin · Xtal.flac".into(),
+                label: "Xtal.flac".into(),
+                meta: "Aphex Twin · 900.0 kB/s · 20.0 MB of 48.2 MB".into(),
                 tag: "42%".into(),
                 tone: Tone::Info,
                 state: "active".into(),
@@ -2114,6 +2383,7 @@ mod tests {
             },
         );
         app.dl_list.set_len(app.order.len());
+        app.refresh_download_context();
         app
     }
 
@@ -2338,7 +2608,28 @@ mod tests {
             let mut d = Driver::sized(Demo(online_user()), w, h);
             d.keys("wait 100");
             assert!(d.lint().is_empty(), "user {w}x{h}: {:?}", d.lint());
+
+            let mut d = Driver::sized(Demo(online_history()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "history {w}x{h}: {:?}", d.lint());
         }
+    }
+
+    #[test]
+    fn a_query_history_round_trips_through_the_config_string() {
+        let queries: Vec<String> = vec!["ambient".into(), "a\tb%c".into(), "48 000".into()];
+        assert_eq!(decode_history(&encode_history(&queries)), queries);
+        assert_eq!(decode_history(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_transfer_row_keeps_the_user_and_progress_below_the_name() {
+        let active = transfer_meta("Amy", "active", 20_000_000, 48_200_000, 900_000, "");
+        assert!(active.starts_with("Amy · 900.0 kB/s · 20.0 MB of 48.2 MB"));
+        let failed = transfer_meta("Amy", "failed", 0, 48_200_000, 0, "peer is offline");
+        assert_eq!(failed, "Amy · failed · peer is offline");
+        let queued = transfer_meta("Amy", "queued", 0, 8, 0, "queue 4");
+        assert_eq!(queued, "Amy · queue 4");
     }
 
     #[test]

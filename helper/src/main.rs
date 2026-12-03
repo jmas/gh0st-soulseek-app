@@ -402,6 +402,13 @@ impl Helper {
                 let dir = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
                 self.download_dir(user, dir);
             }
+            "download_file" => {
+                let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
+                let dir = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
+                let name = m.get(3).map(|s| proto::unesc(s)).unwrap_or_default();
+                let size = m.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.download_file(user, dir, name, size);
+            }
             "browse" => {
                 let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
                 self.browse_user(user);
@@ -416,6 +423,7 @@ impl Helper {
                 let path = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
                 self.cancel(user, path);
             }
+            "cancel_all" => self.cancel_all(),
             "clear" => self.clear_finished(),
             "dir" => {
                 if let Some(dir) = m.get(1).map(|s| proto::unesc(s)) {
@@ -720,6 +728,22 @@ impl Helper {
         }
     }
 
+    /// One file picked in a folder view. The helper uses the folder listing
+    /// it already has, so the remote path comes from the peer's own spelling
+    /// rather than from the app's reconstruction.
+    fn download_file(&mut self, user: String, dir: String, name: String, size: u64) {
+        let found = self
+            .cached_folder(&user, &dir)
+            .or_else(|| self.cached_browse_dir(&user, &dir));
+        let actual = found.map_or(dir, |data| data.actual);
+        let path = join_remote(&actual, &name);
+        let target = local_folder(&self.download_dir, &actual);
+        log_event(&format!(
+            "download file user={user} dir={actual} name={name}"
+        ));
+        self.queue_one(&user, &path, size, target, true);
+    }
+
     fn download(&mut self, user: String, path: String, size: u64, folder: Option<String>) {
         let target = match folder {
             Some(dir) if !dir.is_empty() => local_folder(&self.download_dir, &dir),
@@ -997,6 +1021,31 @@ impl Helper {
             self.send(&["log", "Transfer cancelled"]);
             log_event(&format!("download cancelled {}", basename(&path)));
         }
+    }
+
+    fn cancel_all(&mut self) {
+        let Some(client) = self.client.clone() else {
+            self.send(&["log", "Not connected"]);
+            return;
+        };
+        let downloads = client.get_all_downloads();
+        let mut cancelled = 0;
+        for d in downloads {
+            if d.is_finished() {
+                continue;
+            }
+            self.forget_wanted(&d.username, &d.filename);
+            if client.cancel_download(&d.username, &d.filename) {
+                cancelled += 1;
+            }
+        }
+        let word = if cancelled == 1 {
+            "transfer"
+        } else {
+            "transfers"
+        };
+        self.send(&["log", &proto::esc(&format!("Cancelled {cancelled} {word}"))]);
+        log_event(&format!("cancel all: {cancelled} transfers"));
     }
 
     fn clear_finished(&mut self) {

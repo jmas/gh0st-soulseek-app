@@ -137,6 +137,13 @@ def handle(fields):
         path = unesc(fields[2])
         size = int(fields[3])
         start_download(user, path, size)
+    elif verb == "download_file":
+        user = unesc(fields[1])
+        dir = unesc(fields[2])
+        name = unesc(fields[3])
+        size = int(fields[4])
+        start_download(user, dir + "\\" + name, size)
+        send("log", esc("Queued " + name))
     elif verb == "download_dir":
         user = unesc(fields[1])
         dir = unesc(fields[2])
@@ -178,6 +185,16 @@ def handle(fields):
                 dl["state"] = "cancelled"
                 send("dl", token, esc(dl["user"]), esc(dl["path"]), "cancelled",
                      0, dl["size"], 0, "")
+    elif verb == "cancel_all":
+        count = 0
+        for token, dl in list(state["downloads"].items()):
+            if dl["state"] in ("done", "failed", "cancelled"):
+                continue
+            dl["state"] = "cancelled"
+            count += 1
+            send("dl", token, esc(dl["user"]), esc(dl["path"]), "cancelled",
+                 0, dl["size"], 0, "")
+        send("log", esc("Cancelled %d %s" % (count, "transfer" if count == 1 else "transfers")))
     elif verb == "clear":
         for token, dl in list(state["downloads"].items()):
             if dl["state"] in ("done", "failed", "cancelled"):

@@ -18,7 +18,9 @@ events: the app never polls it with a request. The app's messages are commands.
 | `search <query>` | run one search for 10 s; results stream back |
 | `cancel_search` | stop the running search early |
 | `download <user> <path> <size> [folder]` | queue a file; `folder` is the remote folder whose local subfolder it should keep |
+| `download_file <user> <dir> <name> <size>` | queue one file picked in a folder view; the helper takes the exact remote path from its cached folder listing |
 | `cancel <user> <path>` | cancel a queued or running transfer |
+| `cancel_all` | cancel every active or queued transfer and forget them for reconnect |
 | `clear` | forget every finished transfer |
 | `browse <user>` | read the user's whole share; the helper answers with folder summaries |
 | `folder <user> <dir>` | read one folder and stream its files |
@@ -64,7 +66,10 @@ folder, the file lands in `~/Downloads/Soulseek/Album/Song.flac`. The folder's
 own name is used, the share's `@@alias` root is dropped, and empty or `..`
 pieces are ignored. A single `download` with the optional `<folder>` field uses
 the same rule, so picking a file out of a folder view also lands in that
-folder. Without it, a file goes straight into the download folder as before.
+folder. `download_file` is the folder view's path: the helper already has the
+peer's own spelling of `<dir>` and `<name>`, so it joins them itself instead of
+trusting the app's reconstruction. Without either folder field, a file goes
+straight into the download folder as before.
 
 The helper drops a `hit` for a query that is not the current one, and keeps a
 set of `(user, path, size)` so a later poll of the same result set sends

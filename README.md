@@ -209,19 +209,23 @@ The same script syntax works for taps: `down`, `enter`, `d`, `wait 500`.
 | `Enter` while typing | run the search; results stream in live |
 | `↑` `↓` / `Fn+F` `Fn+X` | move through results or transfers |
 | `Enter` on a result | queue the download and stay in the list |
+| `Enter` in a folder | queue the selected file into that folder |
 | `Enter` on a failed transfer | queue it again and resume its `.part` |
+| `5` / `File` in a folder | queue the selected file |
+| `7` / `All` in a folder | queue the whole folder |
 | `6` / `Loads` | the transfer list, with per-file percentage |
-| `7` / `Stop` | stop the running search, or cancel a selected transfer |
+| `7` / `Stop` | stop the running search, or cancel a selected transfer; in a folder it is `All`; while no search runs it is `History` |
 | `Del` | cancel the selected transfer (asks first) |
+| `8` → Cancel all transfers | stop every active or queued transfer (asks first) |
 | `E` | clear the search results |
 | `Bksp` | clear finished transfers |
-| `8` | the app menu: folder actions, Search again, Clear results, Download location, Log out, Help, Close |
+| `8` | the app menu: folder actions, Search history, Clear results, Download location, Log out, Help, Close |
 | `Fn+H` | Help, built from the page's commands |
-| `Esc` | back one step; on the first page, held 3 s, close the app |
+| `Esc` | back one step; from Loads it returns to the folder or search it was opened from; on the first page, held 3 s, close the app |
 
 `F`, `X`, `Z` and `C` are the four arrows, bare or with Fn, as everywhere in
 Gh0st; no action is bound to them. The command letters avoid the arrow keys:
-`G` connect, `S` find, `D` downloads, `R` search again, `P` download location,
+`G` connect, `S` find, `D` downloads, `R` search history, `P` download location,
 `L` log out, `E` clear results. `Bksp` is only bound in the transfer list,
 where nothing types, so it always edits the query while the search field has
 focus. `PgUp`/`PgDn` (`Fn+L`/`Fn+M`) and `End` (`Fn+N`) move through a list.
@@ -239,6 +243,11 @@ Search results are two lines: the file name, then the user, folder and
 quality. The query and result count live in the top bar, so three results fit
 and every row still carries the folder and bitrate.
 
+While no search is running, `7` / History opens the saved queries. Enter
+repeats the selected query, `Del` removes it, and menu → Clear history empties
+the list. The last 20 queries are kept in
+`soulseek.search_history` in the device config, newest first.
+
 Select a result and open the menu on `8`:
 
 - **Open folder** reads that result's folder and shows its files. The app
@@ -250,10 +259,18 @@ Select a result and open the menu on `8`:
 - **Browse user's folders** reads the user's share and lists every folder with
   its file count and size.
 
-In a folder, `Enter` queues the selected file and `7` / menu → Download folder
-queues the whole folder. In the user's folder list, `Enter` opens the selected
-folder. `Esc` goes back: from a folder to its user list when it was opened
-there, otherwise to the search.
+In a folder, `Enter` or `5` / File queues the selected file, and `7` / All or
+the menu queues the whole folder. In the user's folder list, `Enter` opens the
+selected folder. `Esc` goes back: from a folder to its user list when it was
+opened there, otherwise to the search. Loads keeps that route too: opening it
+from a folder and pressing `Esc` brings the folder back, and the folder keeps
+its selection.
+
+`Loads` uses the same two-line rows as search: the file name over the user,
+speed and progress, with the percentage on the right. The top bar shows how
+many transfers are active. Menu → **Cancel all transfers** stops everything
+that is still active or queued, after one confirmation that names the count
+and says the partial files will be deleted.
 
 A folder download keeps the remote folder as its own folder inside the
 download location. For `@@abc\Music\Album\Song.flac` and the default
@@ -265,9 +282,9 @@ layout.
 
 ### Settings
 
-- `~/.config/cardputerzero/config.json` holds the username and the download
-  folder (`soulseek.username`, `soulseek.download_dir`). The password is never
-  written there.
+- `~/.config/cardputerzero/config.json` holds the username, the download
+  folder and the saved searches (`soulseek.username`, `soulseek.download_dir`,
+  `soulseek.search_history`). The password is never written there.
 - The keyring item is labelled `Soulseek login`, with the attributes
   `service=cpz-soulseek` and `user=<username>`.
 - The default download folder is `~/Downloads/Soulseek`. Menu → Download
@@ -380,6 +397,7 @@ Working:
 
 - login and session-loss reporting, with a Stop chip while connecting
 - live text search with size, bitrate, free slots and peer speed
+- saved search history with repeat and remove
 - two-line results, with the folder, quality and peer visible under the name
 - browse a user's folders, open one folder, or download it without opening it
 - folder downloads keep their remote path as a local subfolder
