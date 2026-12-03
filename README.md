@@ -211,6 +211,55 @@ The helper writes two logs in the app's data folder:
 If the app goes offline again, the last lines say whether the server closed
 the socket, the login was refused, or the user's name was taken elsewhere.
 
+## Publishing to the store
+
+Gh0st's Store lists M5Stack's CardputerZero catalog: it reads the same
+`registry.json` as M5's AppStore, so one submission to
+[CardputerZero/packages](https://github.com/CardputerZero/packages) lists the
+app in both stores.
+
+The listing lives in [app-builder.json](app-builder.json): the title
+**Soulseek**, share code **SLSK**, category Media, the three 320×170
+screenshots in `store/`, the 256 px icon, MIT, and the `jmas` author. Its
+permissions mark `network` and `external_display`; the sandbox's own list
+stays in the desktop file as `X-Gh0st-Permissions=network`. The app runs
+behind another app through `X-Gh0st-Background=true`, but installs no system
+service, so the listing's `background_service` is false.
+
+To submit a release:
+
+1. Build the `.deb`:
+   ```sh
+   cargo build --release --target aarch64-unknown-linux-musl
+   ./build-deb.sh
+   ```
+2. Log in to the developer CLI once. It needs Python 3, git and `dpkg-deb`:
+   ```sh
+   git clone https://github.com/CardputerZero/AppBuilder
+   cd AppBuilder
+   ./czdev login
+   ```
+3. From this repository, where `app-builder.json` and the `.deb` are:
+   ```sh
+   /path/to/AppBuilder/czdev publish --deb cpz-soulseek_0.1.0_arm64.deb
+   ```
+   It forks `CardputerZero/packages`, uploads the `.deb` to a release in your
+   fork, and opens a pull request with the listing, screenshots and SHA-256.
+4. CI validates the package. The first release waits for a person: post a
+   short video of the app running on a real CardputerZero in the PR comments.
+   Later version updates merge automatically once the checks pass.
+
+The upload page at [dev.cardputer.cc](https://dev.cardputer.cc) is the
+alternative to the CLI: it takes the same `app-builder.json` and `.deb` after
+a GitHub login.
+
+The authoritative rules are
+[packages/docs/PUBLISHING.md](https://github.com/CardputerZero/packages/blob/main/docs/PUBLISHING.md),
+the [app-builder.json schema](https://github.com/CardputerZero/AppBuilder/blob/main/docs/APP_BUILDER_JSON.md)
+and, on the Gh0st side,
+[docs/store.md](https://github.com/therezor/CardPuterZeroOS/blob/main/docs/store.md).
+
+
 ## What is here, and what is not
 
 Working:

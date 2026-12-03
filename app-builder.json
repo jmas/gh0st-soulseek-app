@@ -1,0 +1,36 @@
+{
+  "package_name": "cpz-soulseek",
+  "version": "0.1.0",
+  "app_name": "Soulseek",
+  "bin_name": "cpz-soulseek",
+  "description": "Soulseek client for the CardputerZero",
+  "store": {
+    "summary": "Search and download music from Soulseek on your CardputerZero.",
+    "description": "Soulseek on the CardputerZero. Sign in with your account, search the network, and queue tracks or whole folders. The transfer list shows progress, speed and queue place; stop or retry a transfer there. Downloads keep going while another app is in front or the screen is dark, and a shell notice says when one finishes. Passwords live in the system keyring, and the download folder is yours to choose.\n\nThis is an unofficial Soulseek client. It searches and downloads; it does not share files or serve uploads yet.",
+    "categories": [
+      "Media"
+    ],
+    "screenshots": [
+      "store/search.png",
+      "store/downloads.png",
+      "store/menu.png"
+    ],
+    "icon": "icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/jmas/gh0st-soulseek-app",
+    "author": {
+      "github": "jmas",
+      "display_name": "Olex Maslakov"
+    },
+    "share_code": "SLSK",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": true
+    }
+  }
+}
