@@ -79,6 +79,36 @@ The package installs the app, the helper, the desktop file, the icon, and the
 SDK and soulseek-rs licences. `X-Gh0st-Permissions=network` is the only
 permission the app asks for.
 
+## Builds and releases
+
+`.github/workflows/ci.yml` runs on every push to `main`, every pull request,
+and on demand. It formats, lints, tests, builds the static arm64 binaries and
+uploads the `.deb` as the `cpz-soulseek-arm64-deb` artifact. To build without a
+commit, open **Actions → CI → Run workflow**; the artifact is on the run.
+
+A versioned GitHub Release uses `.github/workflows/release.yml`:
+
+1. Set the same version in three places: the workspace `version` in
+   `Cargo.toml`, `Version:` in `DEBIAN/control`, and `version` in
+   `app-builder.json`. Commit and push.
+2. Either push a tag, or run the workflow manually:
+
+   ```sh
+   git tag v0.1.0
+   git push origin v0.1.0
+
+   # or, from main:
+   gh workflow run release.yml -f tag=v0.1.0
+   ```
+
+3. The workflow checks the three versions against the tag, runs the tests,
+   builds the static arm64 `.deb`, and attaches `cpz-soulseek_0.1.0_arm64.deb`
+   and `SHA256SUMS` to the GitHub Release.
+
+A GitHub Release is not a store listing: M5's and Gh0st's stores use the
+submission in [Publishing to the store](#publishing-to-the-store), which needs
+the same `.deb`.
+
 ## Run on a PC
 
 The SDK's simulator needs macOS or Linux:
