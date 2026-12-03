@@ -1104,7 +1104,7 @@ impl Page for App {
                 ui.note(if self.username.is_empty() {
                     "Sign in to search and download."
                 } else {
-                    "Signed out. Your login is kept in the keyring."
+                    "Not connected. Your login is kept in the keyring."
                 });
                 ui.message("wifi-off", "Not connected");
             }
