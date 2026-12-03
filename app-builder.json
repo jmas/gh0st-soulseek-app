@@ -1,6 +1,6 @@
 {
   "package_name": "cpz-soulseek",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "app_name": "Soulseek",
   "bin_name": "cpz-soulseek",
   "description": "Soulseek client for the CardputerZero",
