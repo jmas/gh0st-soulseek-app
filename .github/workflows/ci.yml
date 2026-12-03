@@ -17,7 +17,7 @@ jobs:
     name: Format, lint and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -33,7 +33,7 @@ jobs:
     name: Build the arm64 app and .deb
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
@@ -50,7 +50,7 @@ jobs:
           file target/aarch64-unknown-linux-musl/release/cpz-soulseekd
           file target/aarch64-unknown-linux-musl/release/cpz-soulseek | grep -q 'ARM aarch64'
           file target/aarch64-unknown-linux-musl/release/cpz-soulseek | grep -q 'statically linked'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: cpz-soulseek-arm64-deb
           path: cpz-soulseek_*.deb
