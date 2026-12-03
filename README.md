@@ -117,7 +117,8 @@ The same by hand:
 The release workflow checks the three versions against the tag, runs the tests,
 builds the static arm64 `.deb`, and attaches `cpz-soulseek_0.1.1_arm64.deb` and
 `SHA256SUMS` to the GitHub Release. A manual `workflow_dispatch` of the same
-workflow remains only for retrying a release from `main`.
+workflow remains only for retrying a release from `main`; a retry of an existing
+tag replaces the release's assets and keeps its notes instead of failing.
 
 A GitHub Release is not a store listing: M5's and Gh0st's stores use the
 submission in [Publishing to the store](#publishing-to-the-store), which needs

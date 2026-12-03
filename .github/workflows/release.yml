@@ -93,8 +93,19 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "$TAG" \
-            --title "Soulseek $VERSION" \
-            --target "$GITHUB_SHA" \
-            --generate-notes \
-            cpz-soulseek_*.deb SHA256SUMS
+          set -euo pipefail
+          assets=(cpz-soulseek_*.deb SHA256SUMS)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG already has a release; updating its assets"
+            gh release upload "$TAG" "${assets[@]}" \
+              --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --title "Soulseek $VERSION" \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" \
+              --title "Soulseek $VERSION" \
+              --target "$GITHUB_SHA" \
+              --generate-notes \
+              --repo "$GITHUB_REPOSITORY" \
+              "${assets[@]}"
+          fi
