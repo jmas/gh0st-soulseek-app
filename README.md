@@ -79,6 +79,27 @@ The package installs the app, the helper, the desktop file, the icon, and the
 SDK and soulseek-rs licences. `X-Gh0st-Permissions=network` is the only
 permission the app asks for.
 
+### On the original CardputerZero OS
+
+The binaries are static aarch64 Linux and the package uses the same
+`/usr/share/APPLaunch` paths as Gh0st, so the `.deb` is built to run on M5's
+stock firmware too. Without a Gh0st shell the SDK draws its own bars, opens the
+panel (`/dev/fb_lcd`) and reads the keyboard itself; the stock launcher closes
+the app on Esc held 3 s.
+
+A few Gh0st features have no stock counterpart:
+
+- `X-Gh0st-Background` is ignored by stock firmware. Keep the app in front
+  while a transfer runs; background downloads are not guaranteed there.
+- There may be no Secret Service keyring. The username is still remembered in
+  `config.json`, but the password is asked again on each launch.
+- Shell notices and system sounds have nothing to show or play them; the app's
+  own toasts work.
+
+This repository has been tested on Gh0st OS aarch64 and in the SDK simulator;
+it has not been run on a stock CardputerZero image. The package is `arm64`, so
+it needs the 64-bit stock system.
+
 ## Builds and releases
 
 `.github/workflows/ci.yml` runs on every push to `main`, every pull request,
