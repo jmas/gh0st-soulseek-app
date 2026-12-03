@@ -114,8 +114,17 @@ pub fn unesc(s: &str) -> String {
 /// framing without the SDK's sidecar. Both close on exec.
 pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    // SAFETY: socketpair fills a two-int array.
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) } != 0 {
+    let mut made = false;
+    // As the SDK's sidecar does: SEQPACKET where the system has it, so a
+    // peer close reads as a close; a datagram pair where it does not.
+    for ty in [libc::SOCK_SEQPACKET, libc::SOCK_DGRAM] {
+        // SAFETY: socketpair fills a two-int array.
+        if unsafe { libc::socketpair(libc::AF_UNIX, ty, 0, fds.as_mut_ptr()) } == 0 {
+            made = true;
+            break;
+        }
+    }
+    if !made {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: both fds are fresh and owned from here.
