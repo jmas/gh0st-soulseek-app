@@ -141,6 +141,24 @@ builds the static arm64 `.deb`, and attaches `cpz-soulseek_0.1.1_arm64.deb` and
 workflow remains only for retrying a release from `main`; a retry of an existing
 tag replaces the release's assets and keeps its notes instead of failing.
 
+### A dev build for the test server
+
+A tag with a suffix is a **prerelease**. It uses the base version for the three
+files and is marked prerelease on GitHub, so it never becomes "Latest":
+
+```sh
+python3 scripts/release.py 0.1.0-dev.1 --push
+```
+
+If the base (`0.1.0`) is already the tree's version, the script makes no
+commit — it only creates and pushes `v0.1.0-dev.1`. The Release builds
+`cpz-soulseek_0.1.0_arm64.deb` and marks the release **Pre-release**. That
+`.deb` is the one to put on the dev server.
+
+For a new base, `0.1.1-dev.1` bumps the files to `0.1.1` and tags the dev
+build; the later stable `0.1.1` can tag the same commit. Do not submit a
+prerelease to the M5/Gh0st store.
+
 A GitHub Release is not a store listing: M5's and Gh0st's stores use the
 submission in [Publishing to the store](#publishing-to-the-store), which needs
 the same `.deb`.
