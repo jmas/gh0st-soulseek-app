@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version to release, for example v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish the arm64 .deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl-arm64
+
+      - name: Resolve and check the version
+        id: version
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::run a manual release from main, not $REF"
+            exit 1
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${REF#refs/tags/}"
+          fi
+          tag="${tag#v}"
+          if [ -z "$tag" ]; then
+            echo "::error::no version tag given"
+            exit 1
+          fi
+          deb="$(sed -n 's/^Version: //p' DEBIAN/control)"
+          app="$(python3 -c 'import json; print(json.load(open("app-builder.json"))["version"])')"
+          cargo="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "tag=$tag debian=$deb app-builder=$app cargo=$cargo"
+          for version in "$deb" "$app" "$cargo"; do
+            if [ "$version" != "$tag" ]; then
+              echo "::error::version mismatch: tag v$tag, DEBIAN/control $deb, app-builder.json $app, Cargo.toml $cargo"
+              exit 1
+            fi
+          done
+          echo "tag=v$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --workspace --locked --release --target aarch64-unknown-linux-musl
+
+      - name: Package
+        run: ./build-deb.sh
+
+      - name: Check the binaries are static aarch64
+        run: |
+          file target/aarch64-unknown-linux-musl/release/cpz-soulseek
+          file target/aarch64-unknown-linux-musl/release/cpz-soulseekd
+          file target/aarch64-unknown-linux-musl/release/cpz-soulseek | grep -q 'ARM aarch64'
+          file target/aarch64-unknown-linux-musl/release/cpz-soulseek | grep -q 'statically linked'
+
+      - name: Checksums
+        run: sha256sum cpz-soulseek_*.deb > SHA256SUMS
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --title "Soulseek $VERSION" \
+            --target "$GITHUB_SHA" \
+            --generate-notes \
+            cpz-soulseek_*.deb SHA256SUMS
