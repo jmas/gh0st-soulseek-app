@@ -1,0 +1,1495 @@
+//! A Soulseek client for the M5Stack CardputerZero, on Gh0st SDK v1.
+//!
+//! The app draws the pages and takes the keys. The Soulseek protocol lives
+//! in `cpz-soulseekd`, a helper this app starts through the SDK's sidecar
+//! API: the SDK asks an app to start no threads and keep no idle timers, so
+//! the blocking network library and its threads stay out of the UI process.
+//!
+//! Run it on a PC with `--sim`, keys from stdin:
+//!
+//!     printf 'wait 100\ndown\n' | ./target/debug/cpz-soulseek --sim frames
+
+use cpz_soulseek_proto as proto;
+use gh0st_app::Post;
+use gh0st_app::frames::Ring;
+use gh0st_app::prelude::*;
+use gh0st_app::secret::{Keyring, Lookup};
+use gh0st_app::sidecar::{Env, Sidecar};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+const KEY_USER: &str = "soulseek.username";
+const KEY_DIR: &str = "soulseek.download_dir";
+const KEYRING_SERVICE: &str = "cpz-soulseek";
+
+// Menu commands. Ids stay below 0xffff_fff0, as the SDK asks.
+const CONNECT: u32 = 1;
+const ACCOUNT: u32 = 2;
+const FIND: u32 = 3;
+const DOWNLOADS: u32 = 4;
+const AGAIN: u32 = 5;
+const STOP: u32 = 6;
+const CLEAR_RESULTS: u32 = 7;
+const CLEAR_FINISHED: u32 = 8;
+const CANCEL: u32 = 9;
+const LOGOUT: u32 = 10;
+const FOLDER: u32 = 11;
+const STOP_CONNECT: u32 = 12;
+const CANCEL_DIALOG: u32 = 20;
+const FOLDER_DIALOG: u32 = 21;
+
+const MAX_RESULTS: usize = 500;
+
+/// The sidecar's two fd names. The ring is unused but the SDK's sidecar
+/// hands one to every helper; one pixel of it is enough.
+const ENV: Env = Env {
+    link: "CPZ_LINK_FD",
+    ring: "CPZ_RING_FD",
+};
+
+fn main() {
+    gh0st_app::run(App::new());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Login,
+    Offline,
+    Connecting,
+    Online,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Search,
+    Downloads,
+}
+
+struct Hit {
+    label: String,
+    right: String,
+    user: String,
+    path: String,
+    size: u64,
+    bitrate: u32,
+    slots: u8,
+    speed: u32,
+}
+
+struct DlView {
+    token: u32,
+    label: String,
+    tag: String,
+    tone: Tone,
+    state: String,
+    user: String,
+    path: String,
+    bytes: u64,
+    total: u64,
+    speed: u64,
+    note: String,
+}
+
+struct App {
+    form: Form,
+    username: String,
+    password: String,
+    mode: Mode,
+    error: String,
+    view: View,
+    query: TextField,
+    editing: bool,
+    results: Vec<Hit>,
+    seen: HashSet<(String, String, u64)>,
+    list: List,
+    search_query: String,
+    searching: bool,
+    found: usize,
+    downloads: HashMap<u32, DlView>,
+    order: Vec<u32>,
+    dl_list: List,
+    side: Option<Sidecar>,
+    watch: Option<Watch>,
+    download_dir: PathBuf,
+    pending_cancel: Option<u32>,
+}
+
+impl App {
+    fn new() -> App {
+        App {
+            form: Form::new(),
+            username: String::new(),
+            password: String::new(),
+            mode: Mode::Login,
+            error: String::new(),
+            view: View::Search,
+            query: TextField::new(),
+            editing: true,
+            results: Vec::new(),
+            seen: HashSet::new(),
+            list: List::stopping(),
+            search_query: String::new(),
+            searching: false,
+            found: 0,
+            downloads: HashMap::new(),
+            order: Vec::new(),
+            dl_list: List::stopping(),
+            side: None,
+            watch: None,
+            download_dir: PathBuf::new(),
+            pending_cancel: None,
+        }
+    }
+
+    fn keyring_attrs(user: &str) -> [(&str, &str); 2] {
+        [("service", KEYRING_SERVICE), ("user", user)]
+    }
+
+    /// The helper is a second program shipped beside this one. An env
+    /// override makes a test or a dev build able to point elsewhere.
+    fn helper_path() -> String {
+        if let Ok(path) = std::env::var("CPZ_SOULSEEK_HELPER") {
+            return path;
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let beside = dir.join("cpz-soulseekd");
+            if beside.exists() {
+                return beside.to_string_lossy().into_owned();
+            }
+        }
+        "/usr/share/APPLaunch/bin/cpz-soulseekd".into()
+    }
+
+    fn ensure_helper(&mut self, cx: &mut Cx) -> bool {
+        if let Some(side) = &self.side {
+            if !side.closed() {
+                return true;
+            }
+            if let Some(watch) = self.watch.take() {
+                cx.unwatch(watch);
+            }
+            self.side = None;
+        }
+        let ring = match Ring::create(c"cpz-soulseek", 1, 1) {
+            Ok(ring) => ring,
+            Err(e) => {
+                self.error = format!("No sidecar ring: {e}");
+                return false;
+            }
+        };
+        match Sidecar::spawn(&[Self::helper_path()], ENV, ring) {
+            Ok(side) => {
+                self.watch = Some(cx.watch(side.fd()));
+                if let Some(pid) = side.pid {
+                    cx.adopt(pid);
+                }
+                self.side = Some(side);
+                true
+            }
+            Err(e) => {
+                self.error = format!("No network helper: {e}");
+                false
+            }
+        }
+    }
+
+    fn send(&mut self, fields: &[&str]) -> bool {
+        self.side.as_ref().is_some_and(|side| side.send(fields))
+    }
+
+    fn open_login(&mut self, cx: &mut Cx) {
+        self.form = Form::new()
+            .text("Username")
+            .with(&self.username)
+            .placeholder("your Soulseek login")
+            .password("Password")
+            .with(&self.password)
+            .placeholder("your password");
+        self.form.clear_errors();
+        self.error.clear();
+        self.mode = Mode::Login;
+        let _ = cx;
+    }
+
+    fn submit_login(&mut self, cx: &mut Cx) {
+        let user = self.form.value(0).trim().to_string();
+        let pass = self.form.value(1).to_string();
+        if user.is_empty() {
+            self.form.error(0, "Needed");
+            return;
+        }
+        if user.len() > 64 {
+            self.form.error(0, "Too long");
+            return;
+        }
+        if pass.is_empty() {
+            self.form.error(1, "Needed");
+            return;
+        }
+        if pass.len() > 200 {
+            self.form.error(1, "Too long");
+            return;
+        }
+        self.username = user;
+        self.set_password(pass);
+        self.connect(cx);
+    }
+
+    fn set_password(&mut self, mut next: String) {
+        wipe(&mut self.password);
+        self.password = std::mem::take(&mut next);
+    }
+
+    fn connect(&mut self, cx: &mut Cx) {
+        if self.username.is_empty() || self.password.is_empty() {
+            self.open_login(cx);
+            return;
+        }
+        if !self.ensure_helper(cx) {
+            self.mode = Mode::Offline;
+            return;
+        }
+        self.error.clear();
+        self.mode = Mode::Connecting;
+        self.view = View::Search;
+        self.searching = false;
+        self.results.clear();
+        self.seen.clear();
+        self.found = 0;
+        self.list.select(0);
+        let dir = self.download_dir.to_string_lossy().into_owned();
+        let told_dir = self.send(&["dir", &proto::esc(&dir)]);
+        let told_login = self.send(&[
+            "login",
+            &proto::esc(&self.username),
+            &proto::esc(&self.password),
+        ]);
+        if !told_dir || !told_login {
+            self.mode = Mode::Offline;
+            self.error = "The network helper is not running".into();
+            if let Some(watch) = self.watch.take() {
+                cx.unwatch(watch);
+            }
+            self.side = None;
+        }
+    }
+
+    fn logout(&mut self, cx: &mut Cx) {
+        self.send(&["logout"]);
+        self.mode = Mode::Offline;
+        self.searching = false;
+        self.clear_downloads();
+        let _ = cx;
+    }
+
+    fn start_search(&mut self, cx: &mut Cx) {
+        let query = self.query.text().trim().to_string();
+        if query.is_empty() {
+            cx.toast("Type something to search for");
+            self.editing = true;
+            return;
+        }
+        if query.len() > 120 {
+            cx.toast("Keep the query under 120 bytes");
+            return;
+        }
+        if self.searching {
+            cx.toast("A search is already running");
+            return;
+        }
+        self.editing = false;
+        self.view = View::Search;
+        self.results.clear();
+        self.seen.clear();
+        self.found = 0;
+        self.list.select(0);
+        self.search_query.clone_from(&query);
+        if !self.send(&["search", &proto::esc(&query)]) {
+            self.editing = true;
+            self.search_query.clear();
+            cx.toast("Not connected");
+        }
+    }
+
+    fn clear_results(&mut self) {
+        if self.searching {
+            self.send(&["cancel_search"]);
+        }
+        self.searching = false;
+        self.results.clear();
+        self.seen.clear();
+        self.found = 0;
+        self.search_query.clear();
+        self.list.select(0);
+    }
+
+    fn clear_downloads(&mut self) {
+        self.downloads.clear();
+        self.order.clear();
+        self.dl_list.select(0);
+    }
+
+    fn queue_download(&mut self, index: usize, cx: &mut Cx) {
+        let Some(hit) = self.results.get(index) else {
+            return;
+        };
+        let user = hit.user.clone();
+        let path = hit.path.clone();
+        let size = hit.size;
+        if !self.send(&[
+            "download",
+            &proto::esc(&user),
+            &proto::esc(&path),
+            &size.to_string(),
+        ]) {
+            cx.toast("Not connected");
+        }
+    }
+
+    fn selected_download(&self) -> Option<&DlView> {
+        let token = self.order.get(self.dl_list.selected())?;
+        self.downloads.get(token)
+    }
+
+    /// Enter on a transfer: retry a failed one, do nothing to one that is
+    /// running (Stop is the chip on 7 and Del), and say so for a finished
+    /// one. Cancelling is never a stray Enter away.
+    fn enter_transfer(&mut self, cx: &mut Cx) {
+        let Some(dl) = self.selected_download() else {
+            return;
+        };
+        let state = dl.state.clone();
+        match state.as_str() {
+            "failed" | "cancelled" | "timeout" => {
+                let user = dl.user.clone();
+                let path = dl.path.clone();
+                let size = dl.total;
+                if !self.send(&[
+                    "download",
+                    &proto::esc(&user),
+                    &proto::esc(&path),
+                    &size.to_string(),
+                ]) {
+                    cx.toast("Not connected");
+                }
+            }
+            "done" => cx.toast("That transfer is finished"),
+            _ => {}
+        }
+    }
+
+    fn ask_cancel(&mut self, cx: &mut Cx) {
+        let Some(dl) = self.selected_download() else {
+            return;
+        };
+        if matches!(
+            dl.state.as_str(),
+            "done" | "cancelled" | "failed" | "timeout"
+        ) {
+            cx.toast("That transfer has finished");
+            return;
+        }
+        let token = dl.token;
+        let name = basename(&dl.path);
+        self.pending_cancel = Some(token);
+        cx.ask(
+            CANCEL_DIALOG,
+            Dialog::confirm("Stop transfer", &format!("{name} — delete its part?"))
+                .yes("stop")
+                .no("keep"),
+        );
+    }
+
+    fn show_folder_dialog(&mut self, cx: &mut Cx) {
+        let dir = self.download_dir.to_string_lossy().into_owned();
+        cx.ask(
+            FOLDER_DIALOG,
+            Dialog::text("Download folder", "/home/you/Music")
+                .value(&dir)
+                .yes("save"),
+        );
+    }
+
+    fn set_folder(&mut self, path: &str, cx: &mut Cx) {
+        let path = path.trim();
+        if path.is_empty() {
+            return;
+        }
+        let dir = PathBuf::from(path);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            cx.toast_tone(Tone::Critical, &format!("No such folder: {e}"));
+            return;
+        }
+        self.download_dir = dir;
+        cx.settings().set_str(KEY_DIR, path);
+        let dir = self.download_dir.to_string_lossy().into_owned();
+        self.send(&["dir", &proto::esc(&dir)]);
+    }
+
+    /// Reads one helper event. Returns whether the frame changed.
+    fn handle(&mut self, m: Vec<String>, cx: &mut Cx) -> bool {
+        let Some(verb) = m.first().map(String::as_str) else {
+            return false;
+        };
+        let field = |i: usize| m.get(i).cloned().unwrap_or_default();
+        match verb {
+            "state" => {
+                let what = field(1);
+                let detail = proto::unesc(&field(2));
+                match what.as_str() {
+                    "connecting" => {
+                        self.mode = Mode::Connecting;
+                    }
+                    "online" => {
+                        self.mode = Mode::Online;
+                        self.error.clear();
+                        self.clear_results();
+                        self.editing = true;
+                        self.view = View::Search;
+                        self.query = TextField::new();
+                        // The form's password copy is no longer needed; its
+                        // Drop zeroes the fields.
+                        self.form = Form::new();
+                        cx.settings().set_str(KEY_USER, &self.username);
+                        let mut keyring = Keyring::connect();
+                        let _ = keyring.store(
+                            "Soulseek login",
+                            &Self::keyring_attrs(&self.username),
+                            self.password.as_bytes(),
+                            true,
+                        );
+                        cx.toast_tone(Tone::Ok, &format!("Signed in as {}", self.username));
+                    }
+                    "offline" => {
+                        let was_connecting = self.mode == Mode::Connecting;
+                        let was_online = self.mode == Mode::Online;
+                        self.mode = Mode::Offline;
+                        self.searching = false;
+                        self.clear_downloads();
+                        if !detail.is_empty() {
+                            self.error = detail.clone();
+                            if was_online && !cx.in_front() {
+                                cx.post_with(
+                                    "session",
+                                    "Soulseek disconnected",
+                                    &detail,
+                                    Post {
+                                        tone: Tone::Warning,
+                                        ..Post::default()
+                                    },
+                                );
+                            } else {
+                                cx.toast_tone(Tone::Warning, &detail);
+                            }
+                            if was_connecting {
+                                // A refused login is the common case: clear
+                                // the rejected password and ask again.
+                                self.set_password(String::new());
+                                self.open_login(cx);
+                                self.error = detail;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "search" => {
+                let query = proto::unesc(&field(1));
+                if query != self.search_query {
+                    return false;
+                }
+                match field(2).as_str() {
+                    "begin" => {
+                        self.searching = true;
+                        self.found = 0;
+                    }
+                    "done" => {
+                        self.searching = false;
+                        self.found = field(3).parse().unwrap_or(self.results.len());
+                        let found = self.found.max(self.results.len());
+                        if cx.in_front() {
+                            if found == 0 {
+                                cx.sound(Sound::Error);
+                            }
+                        } else {
+                            let body = if found == 0 {
+                                format!("No results for \"{query}\"")
+                            } else {
+                                format!("{found} results for \"{query}\"")
+                            };
+                            cx.post("search", "Search finished", &body);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "hit" => {
+                let query = proto::unesc(&field(1));
+                if query != self.search_query {
+                    return false;
+                }
+                let user = proto::unesc(&field(2));
+                let size: u64 = field(3).parse().unwrap_or(0);
+                let bitrate: u32 = field(4).parse().unwrap_or(0);
+                let slots: u8 = field(5).parse().unwrap_or(0);
+                let speed: u32 = field(6).parse().unwrap_or(0);
+                let path = proto::unesc(&field(7));
+                let key = (user.clone(), path.clone(), size);
+                if !self.seen.insert(key) || self.results.len() >= MAX_RESULTS {
+                    return false;
+                }
+                let right = human_size(size);
+                self.results.push(Hit {
+                    label: format!("{user} · {}", basename(&path)),
+                    right,
+                    user,
+                    path,
+                    size,
+                    bitrate,
+                    slots,
+                    speed,
+                });
+                self.list.set_len(self.results.len());
+                self.found = self.found.max(self.results.len());
+            }
+            "dl" => {
+                let Ok(token) = field(1).parse::<u32>() else {
+                    return false;
+                };
+                let user = proto::unesc(&field(2));
+                let path = proto::unesc(&field(3));
+                let state = field(4);
+                let bytes: u64 = field(5).parse().unwrap_or(0);
+                let total: u64 = field(6).parse().unwrap_or(0);
+                let speed: u64 = field(7).parse().unwrap_or(0);
+                let note = proto::unesc(&field(8));
+                let previous = self.downloads.get(&token).map(|d| d.state.clone());
+                let (tag, tone) = transfer_tag(&state, bytes, total);
+                let label = format!("{user} · {}", basename(&path));
+                let is_new = previous.is_none();
+                self.downloads.insert(
+                    token,
+                    DlView {
+                        token,
+                        label,
+                        tag,
+                        tone,
+                        state: state.clone(),
+                        user,
+                        path,
+                        bytes,
+                        total,
+                        speed,
+                        note,
+                    },
+                );
+                if is_new {
+                    self.order.push(token);
+                    self.dl_list.set_len(self.order.len());
+                }
+                if let Some(previous) = previous {
+                    let name = self
+                        .downloads
+                        .get(&token)
+                        .map(|d| basename(&d.path))
+                        .unwrap_or_default();
+                    if previous != "done" && state == "done" {
+                        cx.sound(Sound::Notice);
+                        if cx.in_front() {
+                            cx.toast_tone(Tone::Ok, &format!("Downloaded {name}"));
+                        } else {
+                            // Behind another app or with the screen dark, a
+                            // notice waits in the shell until the user looks.
+                            cx.post_with(
+                                "download",
+                                "Download complete",
+                                &name,
+                                Post {
+                                    tone: Tone::Ok,
+                                    ..Post::default()
+                                },
+                            );
+                        }
+                    } else if previous != "failed" && state == "failed" {
+                        let note = self
+                            .downloads
+                            .get(&token)
+                            .map(|d| d.note.clone())
+                            .unwrap_or_default();
+                        let body = if note.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{name}: {note}")
+                        };
+                        if cx.in_front() {
+                            cx.toast_tone(Tone::Critical, &format!("Failed {name}"));
+                        } else {
+                            cx.post_with(
+                                "download-failed",
+                                "Download failed",
+                                &body,
+                                Post {
+                                    tone: Tone::Critical,
+                                    ..Post::default()
+                                },
+                            );
+                        }
+                    }
+                }
+                return true;
+            }
+            "dl_remove" => {
+                let Ok(token) = field(1).parse::<u32>() else {
+                    return false;
+                };
+                self.downloads.remove(&token);
+                self.order.retain(|t| *t != token);
+                self.dl_list.set_len(self.order.len());
+                return true;
+            }
+            "dls_clear" => {
+                self.clear_downloads();
+                return true;
+            }
+            "log" => {
+                let text = proto::unesc(&field(1));
+                if !text.is_empty() {
+                    cx.toast(&text);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Page for App {
+    fn title(&self) -> &str {
+        "Soulseek"
+    }
+
+    fn icon(&self) -> &str {
+        "music"
+    }
+
+    fn about(&self) -> &str {
+        "Search the Soulseek network, queue downloads and follow them here. \
+         Searches and transfers run in a helper beside the app, so the screen \
+         keeps taking keys while they work and the transfers keep going while \
+         the app is behind another one. A finished download posts a notice."
+    }
+
+    fn status(&self) -> Option<(&str, Tone)> {
+        match self.mode {
+            Mode::Online if self.searching => Some(("search", Tone::Info)),
+            Mode::Online => Some(("online", Tone::Ok)),
+            Mode::Connecting => Some(("wait", Tone::Info)),
+            Mode::Offline => Some(("offline", Tone::Warning)),
+            Mode::Login => None,
+        }
+    }
+
+    fn bars(&self) -> Bars {
+        match self.mode {
+            Mode::Login => Bars::top().hints([("Esc", "cancel"), ("Enter", "connect")]),
+            Mode::Connecting => {
+                Bars::top().chip(6, Chip::new("x", "Stop").runs(STOP_CONNECT).danger())
+            }
+            Mode::Offline => Bars::top()
+                .chip(5, Chip::new("wifi", "Connect").runs(CONNECT))
+                .chip(7, Chip::new("user", "Account").runs(ACCOUNT)),
+            Mode::Online => match self.view {
+                View::Downloads => Bars::top()
+                    .chip(5, Chip::new("search", "Find").runs(FIND))
+                    .chip(6, Chip::new("eraser", "Clear").runs(CLEAR_FINISHED))
+                    .chip(7, Chip::new("x", "Stop").runs(CANCEL).danger()),
+                View::Search if self.editing => {
+                    Bars::top().hints([("Esc", "results"), ("Enter", "search")])
+                }
+                View::Search => {
+                    let mut bars = Bars::top()
+                        .chip(5, Chip::new("search", "Find").runs(FIND))
+                        .chip(6, Chip::new("download", "Loads").runs(DOWNLOADS));
+                    bars = bars.chip(
+                        7,
+                        if self.searching {
+                            Chip::new("x", "Stop").runs(STOP).danger()
+                        } else {
+                            Chip::new("rotate-cw", "Again").runs(AGAIN)
+                        },
+                    );
+                    bars
+                }
+            },
+        }
+    }
+
+    fn commands(&self, c: &mut Commands) {
+        match self.mode {
+            Mode::Login => {}
+            Mode::Connecting => {
+                c.add(Command::action(STOP_CONNECT, "Cancel sign-in"));
+            }
+            Mode::Offline => {
+                c.add(Command::action(CONNECT, "Connect").keys("g"));
+                c.add(Command::action(ACCOUNT, "Account").keys("a").opens());
+                c.group("Settings");
+                c.add(Command::action(FOLDER, "Download folder").keys("p").opens());
+            }
+            Mode::Online => match self.view {
+                View::Search => {
+                    c.add(Command::action(FIND, "Find").keys("s").opens());
+                    c.add(Command::action(DOWNLOADS, "Downloads").keys("d").opens());
+                    c.add(Command::action(AGAIN, "Search again").keys("r"));
+                    c.add(Command::action(CLEAR_RESULTS, "Clear results").keys("e"));
+                }
+                View::Downloads => {
+                    c.add(Command::action(FIND, "Search").keys("s").opens());
+                    c.add(Command::action(CANCEL, "Stop transfer").keys("Del"));
+                    c.add(Command::action(CLEAR_FINISHED, "Clear finished").keys("Bksp"));
+                }
+            },
+        }
+        if self.mode == Mode::Online {
+            c.group("Account");
+            c.add(Command::action(FOLDER, "Download folder").keys("p").opens());
+            c.add(Command::action(LOGOUT, "Log out").keys("L"));
+        }
+    }
+
+    fn start(&mut self, cx: &mut Cx) {
+        let saved_user = cx.settings().get_str(KEY_USER).unwrap_or("").to_string();
+        if self.username.is_empty() {
+            self.username = saved_user;
+        }
+        self.download_dir = cx
+            .settings()
+            .get_str(KEY_DIR)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join("Downloads/Soulseek")
+            });
+        let _ = std::fs::create_dir_all(&self.download_dir);
+
+        let mut keyring = Keyring::connect();
+        if !self.username.is_empty()
+            && let Lookup::Found(secret) = keyring.lookup(&Self::keyring_attrs(&self.username))
+            && let Some(text) = secret.as_str()
+        {
+            self.set_password(text.to_string());
+        }
+
+        self.form = Form::new()
+            .text("Username")
+            .with(&self.username)
+            .placeholder("your Soulseek login")
+            .password("Password")
+            .with(&self.password)
+            .placeholder("your password");
+        if self.username.is_empty() || self.password.is_empty() {
+            self.mode = Mode::Login;
+        } else {
+            self.mode = Mode::Offline;
+        }
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Cx) {
+        match self.mode {
+            Mode::Login => {
+                if self.form.key(key) == Some(Edit::Submit) {
+                    self.submit_login(cx);
+                }
+            }
+            Mode::Offline => {
+                if key == Key::Enter {
+                    self.connect(cx);
+                }
+            }
+            Mode::Connecting => {}
+            Mode::Online => {
+                if self.view == View::Search && self.editing {
+                    if self.query.key(key) == Some(Edit::Submit) {
+                        self.start_search(cx);
+                    }
+                    return;
+                }
+                match self.view {
+                    View::Search => {
+                        if let Some(Action::Open(i)) = self.list.key(key) {
+                            self.queue_download(i, cx);
+                        }
+                    }
+                    View::Downloads => {
+                        if let Some(Action::Open(_)) = self.dl_list.key(key) {
+                            self.enter_transfer(cx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn command(&mut self, id: u32, _: Step, cx: &mut Cx) {
+        match id {
+            CONNECT => match self.mode {
+                Mode::Login => self.submit_login(cx),
+                Mode::Offline => self.connect(cx),
+                _ => {}
+            },
+            ACCOUNT => self.open_login(cx),
+            FIND => {
+                if self.mode == Mode::Online {
+                    self.view = View::Search;
+                    self.editing = true;
+                }
+            }
+            DOWNLOADS => {
+                if self.mode == Mode::Online {
+                    self.view = View::Downloads;
+                    self.editing = false;
+                }
+            }
+            AGAIN => {
+                if self.mode == Mode::Online {
+                    self.start_search(cx);
+                }
+            }
+            STOP => {
+                self.send(&["cancel_search"]);
+            }
+            STOP_CONNECT => {
+                self.send(&["cancel_login"]);
+                self.mode = Mode::Offline;
+                self.error.clear();
+            }
+            CLEAR_RESULTS => self.clear_results(),
+            CLEAR_FINISHED => {
+                self.send(&["clear"]);
+            }
+            CANCEL => self.ask_cancel(cx),
+            LOGOUT => self.logout(cx),
+            FOLDER if matches!(self.mode, Mode::Online | Mode::Offline) => {
+                self.show_folder_dialog(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn answer(&mut self, id: u32, answer: Answer, cx: &mut Cx) {
+        match (id, answer) {
+            (CANCEL_DIALOG, Answer::Yes(_)) => {
+                if let Some(token) = self.pending_cancel.take()
+                    && let Some(dl) = self.downloads.get(&token)
+                {
+                    let user = dl.user.clone();
+                    let path = dl.path.clone();
+                    self.send(&["cancel", &proto::esc(&user), &proto::esc(&path)]);
+                }
+            }
+            (CANCEL_DIALOG, _) => self.pending_cancel = None,
+            (FOLDER_DIALOG, Answer::Yes(path)) => self.set_folder(&path, cx),
+            _ => {}
+        }
+    }
+
+    fn back(&mut self, _cx: &mut Cx) -> bool {
+        match self.mode {
+            Mode::Login => {
+                if self.username.is_empty() {
+                    return true;
+                }
+                self.mode = Mode::Offline;
+                false
+            }
+            Mode::Connecting => {
+                self.send(&["cancel_login"]);
+                self.mode = Mode::Offline;
+                self.error.clear();
+                false
+            }
+            Mode::Offline => true,
+            Mode::Online => {
+                if self.view == View::Downloads {
+                    self.view = View::Search;
+                    return false;
+                }
+                if self.editing {
+                    self.editing = false;
+                    return false;
+                }
+                if !self.search_query.is_empty() || !self.results.is_empty() {
+                    // Back to the field to refine the query; the results
+                    // stay until Clear results (Bksp) says otherwise.
+                    self.editing = true;
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn can_back(&self) -> bool {
+        match self.mode {
+            Mode::Online => {
+                self.view == View::Downloads
+                    || self.editing
+                    || !self.search_query.is_empty()
+                    || !self.results.is_empty()
+            }
+            Mode::Login => !self.username.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn typing(&self) -> bool {
+        match self.mode {
+            Mode::Login => true,
+            Mode::Online => self.view == View::Search && self.editing,
+            _ => false,
+        }
+    }
+
+    fn ready(&mut self, _: Watch, cx: &mut Cx) {
+        let mut messages = Vec::new();
+        if let Some(side) = &self.side {
+            while let Some(m) = side.recv() {
+                messages.push(m);
+            }
+        }
+        if messages.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for m in messages {
+            changed |= self.handle(m, cx);
+        }
+        if changed {
+            cx.redraw();
+        }
+    }
+
+    fn exited(&mut self, _: i32, code: Option<i32>, cx: &mut Cx) {
+        if self.side.is_some() {
+            if let Some(watch) = self.watch.take() {
+                cx.unwatch(watch);
+            }
+            self.side = None;
+            if self.mode == Mode::Online || self.mode == Mode::Connecting {
+                self.mode = Mode::Offline;
+                self.error = match code {
+                    Some(code) => format!("Network helper stopped ({code})"),
+                    None => "Network helper stopped".into(),
+                };
+                cx.toast_tone(Tone::Critical, &self.error);
+            }
+        }
+    }
+
+    fn stop(&mut self, _: &mut Cx) {
+        self.send(&["quit"]);
+        self.set_password(String::new());
+    }
+
+    fn detail(&self) -> Vec<(&str, String)> {
+        if self.mode != Mode::Online {
+            return Vec::new();
+        }
+        match self.view {
+            View::Search => {
+                let Some(hit) = self.results.get(self.list.selected()) else {
+                    return Vec::new();
+                };
+                let mut out = vec![
+                    ("File", hit.path.clone()),
+                    ("User", hit.user.clone()),
+                    ("Size", human_size(hit.size)),
+                ];
+                if hit.bitrate > 0 {
+                    out.push(("Bitrate", format!("{} kbps", hit.bitrate)));
+                }
+                if hit.slots > 0 {
+                    out.push(("Free slots", hit.slots.to_string()));
+                }
+                if hit.speed > 0 {
+                    out.push(("Peer speed", format!("{}/s", human_size(hit.speed.into()))));
+                }
+                out
+            }
+            View::Downloads => {
+                let Some(dl) = self.selected_download() else {
+                    return Vec::new();
+                };
+                let mut out = vec![
+                    ("File", dl.path.clone()),
+                    ("User", dl.user.clone()),
+                    ("Size", human_size(dl.total)),
+                    ("State", dl.state.clone()),
+                    (
+                        "Progress",
+                        format!("{} of {}", human_size(dl.bytes), human_size(dl.total)),
+                    ),
+                    ("Speed", format!("{}/s", human_size(dl.speed))),
+                ];
+                if !dl.note.is_empty() {
+                    out.push(("Note", dl.note.clone()));
+                }
+                out
+            }
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui) {
+        match self.mode {
+            Mode::Login => {
+                ui.form(&self.form);
+                if !self.error.is_empty() {
+                    ui.note(&self.error);
+                }
+            }
+            Mode::Connecting => {
+                ui.note(&format!("Signing in as {}.", self.username));
+                ui.message("loader", "Connecting…");
+            }
+            Mode::Offline => {
+                ui.note(if self.username.is_empty() {
+                    "Sign in to search and download."
+                } else {
+                    "Signed out. Your login is kept in the keyring."
+                });
+                ui.message("wifi-off", "Not connected");
+            }
+            Mode::Online => match self.view {
+                View::Search => self.draw_search(ui),
+                View::Downloads => self.draw_downloads(ui),
+            },
+        }
+    }
+}
+
+impl App {
+    fn draw_search(&self, ui: &mut Ui) {
+        if self.editing {
+            ui.field(&self.query, "Search", true);
+            ui.note("Enter to search · Esc to the results");
+        } else {
+            ui.note(&self.search_line());
+        }
+        if self.results.is_empty() {
+            if self.searching {
+                ui.message("search", "Searching…");
+            } else {
+                ui.message("music", "No results yet");
+            }
+            return;
+        }
+        let rows: Vec<Row> = self
+            .results
+            .iter()
+            .map(|hit| Row::info(&hit.label, &hit.right).plain())
+            .collect();
+        ui.list(&self.list, &rows);
+    }
+
+    fn search_line(&self) -> String {
+        let shown = self.results.len();
+        let total = self.found.max(shown);
+        if self.searching {
+            format!("\"{}\" · {} found so far", self.search_query, total)
+        } else if self.search_query.is_empty() {
+            "Press 5 or Enter a query".into()
+        } else if total > shown {
+            format!("\"{}\" · {shown} shown of {total}", self.search_query)
+        } else {
+            format!("\"{}\" · {shown} results", self.search_query)
+        }
+    }
+
+    fn draw_downloads(&self, ui: &mut Ui) {
+        let active = self
+            .downloads
+            .values()
+            .filter(|d| !is_terminal(&d.state))
+            .count();
+        ui.note(&format!(
+            "{} {} · {active} active",
+            self.order.len(),
+            if self.order.len() == 1 {
+                "transfer"
+            } else {
+                "transfers"
+            }
+        ));
+        if self.order.is_empty() {
+            ui.message("download", "No transfers");
+            return;
+        }
+        let rows: Vec<Row> = self
+            .order
+            .iter()
+            .filter_map(|token| self.downloads.get(token))
+            .map(|dl| Row::tag(&dl.label, &dl.tag, dl.tone).plain())
+            .collect();
+        ui.list(&self.dl_list, &rows);
+    }
+}
+
+fn is_terminal(state: &str) -> bool {
+    matches!(state, "done" | "cancelled" | "failed" | "timeout")
+}
+
+fn transfer_tag(state: &str, bytes: u64, total: u64) -> (String, Tone) {
+    match state {
+        "active" => {
+            let pct = bytes
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100) as u8;
+            (format!("{pct}%"), Tone::Info)
+        }
+        "queued" => ("queue".into(), Tone::Info),
+        "paused" => ("paused".into(), Tone::Warning),
+        "done" => ("done".into(), Tone::Ok),
+        "failed" => ("failed".into(), Tone::Critical),
+        "timeout" => ("timeout".into(), Tone::Critical),
+        "cancelled" => ("stopped".into(), Tone::Info),
+        _ => (state.to_string(), Tone::Info),
+    }
+}
+
+fn basename(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .find(|p| !p.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "kB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Zeroes a password's bytes so the compiler can't leave them behind.
+fn wipe(s: &mut String) {
+    // SAFETY: writing zero bytes over the string's live buffer, then
+    // clearing it through the normal API.
+    unsafe {
+        let bytes = s.as_mut_vec();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gh0st_app::testing::Driver;
+
+    #[test]
+    fn sizes_read_the_way_people_say_them() {
+        assert_eq!(human_size(900), "900 B");
+        assert_eq!(human_size(1500), "1.5 kB");
+        assert_eq!(human_size(4_200_000), "4.2 MB");
+    }
+
+    #[test]
+    fn a_remote_path_loses_its_folders() {
+        assert_eq!(basename("@@abc\\Music\\Song.flac"), "Song.flac");
+        assert_eq!(basename("Music/Song.mp3"), "Song.mp3");
+        assert_eq!(basename("Song.mp3"), "Song.mp3");
+    }
+
+    #[test]
+    fn a_percentage_stops_at_a_hundred() {
+        assert_eq!(transfer_tag("active", 50, 100).0, "50%");
+        assert_eq!(transfer_tag("active", 200, 100).0, "100%");
+        assert_eq!(transfer_tag("done", 0, 0).0, "done");
+    }
+
+    /// The page a test draws: the real one with its `start` skipped, so no
+    /// settings, keyring or helper is touched.
+    struct Demo(App);
+
+    impl Page for Demo {
+        fn title(&self) -> &str {
+            self.0.title()
+        }
+        fn status(&self) -> Option<(&str, Tone)> {
+            self.0.status()
+        }
+        fn bars(&self) -> Bars {
+            self.0.bars()
+        }
+        fn typing(&self) -> bool {
+            self.0.typing()
+        }
+        fn draw(&self, ui: &mut Ui) {
+            self.0.draw(ui)
+        }
+        fn commands(&self, c: &mut Commands) {
+            self.0.commands(c)
+        }
+        fn command(&mut self, id: u32, step: Step, cx: &mut Cx) {
+            self.0.command(id, step, cx)
+        }
+        fn key(&mut self, key: Key, cx: &mut Cx) {
+            if key == Key::Char('q') {
+                // A stand-in for a helper event, so a test can drive the
+                // background-notice path without a process.
+                let fields = vec![
+                    "dl".into(),
+                    "7".into(),
+                    "Aphex Twin".into(),
+                    "@@abc\\Music\\Xtal.flac".into(),
+                    "done".into(),
+                    "48200000".into(),
+                    "48200000".into(),
+                    "0".into(),
+                    "".into(),
+                ];
+                let _ = self.0.handle(fields, cx);
+            } else {
+                self.0.key(key, cx);
+            }
+        }
+    }
+
+    fn online_search() -> App {
+        let mut app = App::new();
+        app.mode = Mode::Online;
+        app.view = View::Search;
+        app.search_query = "ambient".into();
+        app.found = 8;
+        app.editing = false;
+        app.results.push(Hit {
+            label: "Aphex Twin · Xtal.flac".into(),
+            right: "48.2 MB".into(),
+            user: "Aphex Twin".into(),
+            path: "@@abc\\Music\\Xtal.flac".into(),
+            size: 48_200_000,
+            bitrate: 1411,
+            slots: 1,
+            speed: 1_200_000,
+        });
+        app.results.push(Hit {
+            label: "A very long user name · a very long track name that must elide.flac".into(),
+            right: "8.9 MB".into(),
+            user: "A very long user name".into(),
+            path: "@@abc\\Music\\long.flac".into(),
+            size: 8_900_000,
+            bitrate: 320,
+            slots: 0,
+            speed: 0,
+        });
+        app.list.set_len(app.results.len());
+        app
+    }
+
+    fn online_downloads() -> App {
+        let mut app = App::new();
+        app.mode = Mode::Online;
+        app.view = View::Downloads;
+        app.editing = false;
+        let token = 7;
+        app.order.push(token);
+        app.downloads.insert(
+            token,
+            DlView {
+                token,
+                label: "Aphex Twin · Xtal.flac".into(),
+                tag: "42%".into(),
+                tone: Tone::Info,
+                state: "active".into(),
+                user: "Aphex Twin".into(),
+                path: "@@abc\\Music\\Xtal.flac".into(),
+                bytes: 20_000_000,
+                total: 48_200_000,
+                speed: 900_000,
+                note: String::new(),
+            },
+        );
+        app.dl_list.set_len(app.order.len());
+        app
+    }
+
+    fn login_app() -> App {
+        let mut app = App::new();
+        app.username = "testuser".into();
+        app.password = "hunter2".into();
+        app.form = Form::new()
+            .text("Username")
+            .with("testuser")
+            .password("Password")
+            .with("hunter2");
+        app.mode = Mode::Login;
+        app
+    }
+
+    fn offline_app() -> App {
+        let mut app = App::new();
+        app.username = "testuser".into();
+        app.password = "hunter2".into();
+        app.mode = Mode::Offline;
+        app
+    }
+
+    /// A Demo that leaves the parse state where a test can read it after
+    /// a key: the query text and how many results are still held.
+    struct ProbeDemo {
+        demo: Demo,
+        probe: std::rc::Rc<std::cell::RefCell<(String, usize)>>,
+    }
+
+    impl Page for ProbeDemo {
+        fn title(&self) -> &str {
+            self.demo.title()
+        }
+        fn status(&self) -> Option<(&str, Tone)> {
+            self.demo.status()
+        }
+        fn bars(&self) -> Bars {
+            self.demo.bars()
+        }
+        fn typing(&self) -> bool {
+            self.demo.typing()
+        }
+        fn draw(&self, ui: &mut Ui) {
+            self.demo.draw(ui)
+        }
+        fn commands(&self, c: &mut Commands) {
+            self.demo.commands(c)
+        }
+        fn command(&mut self, id: u32, step: Step, cx: &mut Cx) {
+            self.demo.command(id, step, cx)
+        }
+        fn key(&mut self, key: Key, cx: &mut Cx) {
+            self.demo.key(key, cx);
+            *self.probe.borrow_mut() = (
+                self.demo.0.query.text().to_string(),
+                self.demo.0.results.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn backspace_edits_the_query_in_search_mode() {
+        let mut app = online_search();
+        app.editing = true;
+        app.query.set("ambient");
+        let probe = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0)));
+        let mut d = Driver::new(ProbeDemo {
+            demo: Demo(app),
+            probe: probe.clone(),
+        });
+        d.keys("backspace");
+        let (text, results) = probe.borrow().clone();
+        assert_eq!(text, "ambien");
+        assert_eq!(results, 2, "Backspace must not clear the results");
+    }
+
+    fn connecting_app() -> App {
+        let mut app = App::new();
+        app.username = "testuser".into();
+        app.password = "hunter2".into();
+        app.mode = Mode::Connecting;
+        app
+    }
+
+    #[test]
+    fn the_login_offline_and_connecting_pages_keep_the_design_lint_clean() {
+        for (w, h) in [(320, 170), (320, 240)] {
+            let mut d = Driver::sized(Demo(login_app()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "login {w}x{h}: {:?}", d.lint());
+
+            let mut d = Driver::sized(Demo(offline_app()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "offline {w}x{h}: {:?}", d.lint());
+
+            let mut d = Driver::sized(Demo(connecting_app()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "connecting {w}x{h}: {:?}", d.lint());
+        }
+    }
+
+    #[test]
+    fn a_download_finished_behind_posts_a_notice() {
+        let mut d = Driver::new(Demo(online_downloads()));
+        d.pause();
+        d.keys("q");
+        let notices = d.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.tag == "download" && n.title == "Download complete"),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn arrows_move_instead_of_running_actions() {
+        // Fn+F is Up, and bare F is the same arrow on a page that isn't
+        // typing. Neither may run the old "f" command for the download
+        // folder.
+        for keys in ["up", "f", "fn+f"] {
+            let mut d = Driver::new(Demo(online_search()));
+            d.keys(keys);
+            assert!(
+                d.dialog().is_none(),
+                "{keys} opened a dialog: {:?}",
+                d.dialog()
+            );
+        }
+        // Fn+X is Down, and bare X the same arrow. It must not run the old
+        // "x" command that stopped a transfer.
+        for keys in ["down", "x", "fn+x"] {
+            let mut d = Driver::new(Demo(online_downloads()));
+            d.keys(keys);
+            assert!(
+                d.dialog().is_none(),
+                "{keys} opened a dialog: {:?}",
+                d.dialog()
+            );
+        }
+        // Enter on a running transfer must not arm a cancel either: Stop
+        // is the chip on 7 and Del.
+        let mut d = Driver::new(Demo(online_downloads()));
+        d.keys("enter");
+        assert!(d.dialog().is_none(), "Enter opened a cancel dialog");
+    }
+
+    #[test]
+    fn the_search_page_keeps_the_design_lint_clean() {
+        for (w, h) in [(320, 170), (320, 240)] {
+            let mut d = Driver::sized(Demo(online_search()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "{w}x{h}: {:?}", d.lint());
+        }
+    }
+
+    #[test]
+    fn the_transfer_page_keeps_the_design_lint_clean() {
+        for (w, h) in [(320, 170), (320, 240)] {
+            let mut d = Driver::sized(Demo(online_downloads()), w, h);
+            d.keys("wait 100");
+            assert!(d.lint().is_empty(), "{w}x{h}: {:?}", d.lint());
+        }
+    }
+}

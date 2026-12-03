@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["app", "helper", "proto"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+cpz-soulseek-proto = { path = "proto" }
+gh0st-app = { git = "https://github.com/therezor/CardPuterZeroOS", branch = "sdk-v1" }
+# The library crate of https://github.com/michel/soulseek-rs.
+soulseek-rs-lib = "21"
+libc = "0.2"
+
+# Gh0st's own profile: small code, one unit, no symbols, for a 512 MB device.
+# The SDK is written for panic = "abort": nothing in it catches a panic or
+# expects to outlive one, so a panic must end the app at once.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false

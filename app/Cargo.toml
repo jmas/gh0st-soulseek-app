@@ -1,0 +1,16 @@
+[package]
+name = "cpz-soulseek"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A Soulseek client UI for the M5Stack CardputerZero, on Gh0st SDK v1"
+
+[[bin]]
+name = "cpz-soulseek"
+path = "src/main.rs"
+
+[dependencies]
+gh0st-app.workspace = true
+cpz-soulseek-proto.workspace = true

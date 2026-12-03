@@ -1,0 +1,9 @@
+Package: cpz-soulseek
+Version: 0.1.0
+Architecture: arm64
+Maintainer: cpz-soulseek contributors
+Section: APPLaunch
+Priority: optional
+Description: Soulseek client for the CardputerZero
+ Search the Soulseek network, queue downloads and follow the transfers
+ from the device. Runs on Gh0st OS and on stock firmware, on Gh0st SDK v1.

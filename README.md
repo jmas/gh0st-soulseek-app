@@ -1,0 +1,223 @@
+# cpz-soulseek
+
+[![CI](https://github.com/jmas/gh0st-soulseek-app/actions/workflows/ci.yml/badge.svg)](https://github.com/jmas/gh0st-soulseek-app/actions/workflows/ci.yml)
+
+A Soulseek client for the **M5Stack CardputerZero**, written in Rust on
+**Gh0st SDK v1** and built on the
+[`soulseek-rs`](https://github.com/michel/soulseek-rs) library.
+
+Search the network, pick a file, queue it, and watch the transfer on the
+device. The UI is a normal SDK app: the OS bars, the eight keys, the menu on
+`8`, Help on `Fn+H`. Credentials live in the system keyring.
+
+![the search page](docs/search.png)
+
+The three crates mirror the picture below:
+
+```text
+app/     cpz-soulseek      the gh0st-app page
+helper/  cpz-soulseekd     the Soulseek client process
+proto/   the tab-separated link both compile
+```
+
+## Architecture
+
+The SDK asks an app to **start no threads and keep no idle timers**, while the
+Soulseek library is blocking: it owns sockets, transfer threads and a client
+loop. So the app is shipped as two programs that meet over a socket pair:
+
+```text
+┌─────────────────────────────┐         ┌──────────────────────────────┐
+│ cpz-soulseek                │  link   │ cpz-soulseekd                │
+│  gh0st-app pages, keys,     │◀───────▶│  soulseek-rs-lib, sockets,   │
+│  list, dialogs, keyring     │  proto  │  transfer threads            │
+└─────────────────────────────┘         └──────────────────────────────┘
+        started by the SDK's sidecar API, one message per packet
+```
+
+- `cpz-soulseek` is the first page. It opens no connection at start; pressing
+  Connect/Enter starts the helper and asks it to log in.
+- `cpz-soulseekd` is a sidecar. It inherits one end of a socket pair from the
+  SDK, speaks the tab-separated protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md),
+  and exits when the link closes or the app dies (`PR_SET_PDEATHSIG`).
+- The app registers the helper's fd with `cx.watch` and reaps it with
+  `cx.adopt`; `Page::ready` drains events and `cx.redraw()` asks for a frame.
+  No polling timer runs in the app.
+- The package declares `X-Gh0st-Background=true`. With that default, or the
+  user's switch in Settings > Apps, leaving the front or the screen going dark
+  sends the app behind instead of freezing its cgroup. The helper is in that
+  cgroup, so it keeps downloading and `Page::ready` keeps draining. With the
+  permission off, the shell freezes the cgroup and transfers pause until the
+  app returns.
+
+## Build
+
+Rust 1.98 or newer, as SDK v1 asks:
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl
+```
+
+`.cargo/config.toml` links the static musl binaries with `rust-lld`, tuned for
+the Cortex-A53 without `aes`/`sha2` (the CM0's A53 lacks them). The two release
+binaries are:
+
+```text
+target/aarch64-unknown-linux-musl/release/cpz-soulseek     ~1.5 MB
+target/aarch64-unknown-linux-musl/release/cpz-soulseekd    ~0.9 MB
+```
+
+Pack the `.deb` (needs `dpkg-deb`; on macOS `brew install dpkg`):
+
+```sh
+./build-deb.sh
+sudo apt install ./cpz-soulseek_0.1.0_arm64.deb
+```
+
+The package installs the app, the helper, the desktop file, the icon, and the
+SDK and soulseek-rs licences. `X-Gh0st-Permissions=network` is the only
+permission the app asks for.
+
+## Run on a PC
+
+The SDK's simulator needs macOS or Linux:
+
+```sh
+cargo build
+./target/debug/cpz-soulseek --sim frames
+```
+
+(or `cargo run -p cpz-soulseek -- --sim frames`; the helper must be built too,
+which `cargo build` does.)
+
+`--sim` reads key scripts on stdin, one step per line, and writes a PNG per
+new frame. To see the whole UI without an account or a network, point the app
+at the fake helper:
+
+```sh
+CPZ_SOULSEEK_HELPER=$PWD/scripts/fake-helper.py \
+  ./target/debug/cpz-soulseek --sim frames <<'EOF'
+type testuser
+tab
+type hunter2
+enter
+wait 1200
+type ambient
+enter
+wait 4200
+enter
+wait 800
+d
+wait 2500
+EOF
+```
+
+The same script syntax works for taps: `down`, `enter`, `d`, `wait 500`.
+
+## Using it
+
+| Key | What it does |
+|---|---|
+| `Enter` on the login form | sign in; the password goes to the keyring on success |
+| `Enter` on the first page | connect with the saved login |
+| `5` / `Find` | focus the query field (or open it from Downloads) |
+| `Enter` while typing | run the search; results stream in live |
+| `↑` `↓` / `Fn+F` `Fn+X` | move through results or transfers |
+| `Enter` on a result | queue the download and stay in the list |
+| `Enter` on a failed transfer | queue it again and resume its `.part` |
+| `6` / `Loads` | the transfer list, with per-file percentage |
+| `7` / `Stop` | stop the running search, or cancel a selected transfer |
+| `Del` | cancel the selected transfer (asks first) |
+| `E` | clear the search results |
+| `Bksp` | clear finished transfers |
+| `8` | the app menu: Search again, Clear results, Download folder, Log out, Help, Close |
+| `Fn+H` | Help, built from the page's commands |
+| `Esc` | back one step; on the first page, held 3 s, close the app |
+
+`F`, `X`, `Z` and `C` are the four arrows, bare or with Fn, as everywhere in
+Gh0st; no action is bound to them. The command letters avoid the arrow keys:
+`G` connect, `S` find, `D` downloads, `R` search again, `P` download folder,
+`L` log out, `E` clear results. `Bksp` is only bound in the transfer list,
+where nothing types, so it always edits the query while the search field has
+focus. `PgUp`/`PgDn` (`Fn+L`/`Fn+M`) and `End` (`Fn+N`) move through a list.
+Enter on a transfer that is still running does nothing: cancelling is the chip
+on 7 or `Del`, and it asks first.
+
+Completed transfers are kept in the list until `6` → Clear finished. A failed
+download can be queued again with Enter; the library resumes its `.part`.
+
+![the transfer list](docs/downloads.png)
+
+### Settings
+
+- `~/.config/cardputerzero/config.json` holds the username and the download
+  folder (`soulseek.username`, `soulseek.download_dir`). The password is never
+  written there.
+- The keyring item is labelled `Soulseek login`, with the attributes
+  `service=cpz-soulseek` and `user=<username>`.
+- The default download folder is `~/Downloads/Soulseek`. Menu → Download
+  folder changes it; the helper is told at once.
+- Files are saved by the library, with a resumable `<file>.part` beside the
+  final name. A download survives an app restart only in the sense that
+  re-queueing the same file resumes from the partial.
+
+## Background
+
+The `.desktop` file asks for `X-Gh0st-Background=true`, so the shell keeps the
+app running behind another app and when the screen goes dark. The SDK stops
+drawing and reading keys; the watched helper fd, and therefore `Page::ready`,
+goes on. Transfers continue in the helper.
+
+When the app is not in front, it reports through the shell instead of a toast:
+
+| Event | Notice tag | Title |
+|---|---|---|
+| a search finished | `search` | Search finished |
+| a download finished | `download` | Download complete |
+| a download failed | `download-failed` | Download failed |
+| the session dropped | `session` | Soulseek disconnected |
+
+The same tag posted again replaces the earlier notice, so the notification
+centre keeps the latest of each kind. In front, the same events are toasts and
+sounds on the page.
+
+The app does not call `keep_awake`: the screen may sleep while a transfer runs,
+which is the point of running behind. If the user turns background execution
+off for this app, the shell freezes the app's cgroup; the helper is in it, so
+downloads pause until the app comes back.
+
+## What is here, and what is not
+
+Working:
+
+- login and session-loss reporting, with a Stop chip while connecting
+- live text search with size, bitrate, free slots and peer speed
+- queue downloads, progress, speed, cancel, clear finished, retry
+- background downloads and shell notices behind another app or a dark screen
+- keyring storage, download folder setting, Help/menu, simulator
+
+Not in this first version:
+
+- sharing/uploading, the listener, browse, wishlist, rooms and private messages
+  (the library supports them; the UI does not expose them yet)
+- more than one search at a time, and more than the first 500 hits of a search
+- a keyring-unlock card when the keyring is locked: the app then asks for the
+  password again
+
+The helper logs in without a listener and shares nothing, so downloads from a
+peer that is itself firewalled can fail; peers reachable directly work. Opening
+a listener and mapping a port are the next step, along with sharing.
+
+Adding a feature usually means one `match` arm in the helper's command parser,
+one event shape in the protocol doc, and one page or list in the app.
+
+## Licences
+
+The app is MIT (`LICENSE`). It links Gh0st SDK v1, whose notices are shipped
+as `gh0st-app-NOTICES.txt`, and `soulseek-rs-lib`, MIT, whose licence is
+`soulseek-rs-LICENSE.txt`.
+
+The icon is a pixel-art variation of the Soulseek phoenix, recolored for the
+dark Gh0st tile. Soulseek is a trademark of its owners; this is an unofficial
+client.

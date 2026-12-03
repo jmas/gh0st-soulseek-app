@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Soulseek
+Comment=Search and download from the Soulseek network
+Exec=/usr/share/APPLaunch/bin/cpz-soulseek
+Icon=share/images/cpz-soulseek.png
+Terminal=false
+X-Gh0st-SDK=1
+X-Gh0st-Background=true
+X-Gh0st-Screen=any
+X-Gh0st-Permissions=network
