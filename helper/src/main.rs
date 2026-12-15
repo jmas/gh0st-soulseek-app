@@ -30,6 +30,11 @@ const SEARCH_WINDOW: Duration = Duration::from_secs(10);
 /// The helper's loop: read commands, poll state, flush events.
 /// How often the client's accumulated state is read while online.
 const POLL: Duration = Duration::from_millis(250);
+/// Active transfers change bytes and speed every poll; send the app at most
+/// one progress event per second, plus every state change straight away.
+const DL_UPDATE: Duration = Duration::from_secs(1);
+/// A queue file from a damaged or hostile source still has a bound.
+const MAX_QUEUE_FILES: usize = 2000;
 /// A peer can take a while to answer a browse or a folder request. The
 /// library keeps its own pending entries, but gives no event when a peer
 /// stays silent, so the helper sets its own limit.
@@ -62,6 +67,7 @@ fn main() {
     }
 
     let (done_tx, done_rx) = mpsc::channel();
+    let (queue_owner, wanted, targets) = load_queue();
     let mut helper = Helper {
         fd,
         out: VecDeque::new(),
@@ -72,8 +78,10 @@ fn main() {
         login_user: String::new(),
         login_pass: String::new(),
         login_is_reconnect: false,
-        wanted: Vec::new(),
-        targets: HashMap::new(),
+        wanted,
+        targets,
+        queue_owner,
+        queue_dirty: false,
         pending_browse: None,
         pending_folder: None,
         browse_cache: None,
@@ -82,12 +90,14 @@ fn main() {
         reconnect_at: None,
         reconnect_tries: 0,
         last_ping: Instant::now(),
+        ping_soon: false,
         search: None,
         pending: None,
         done_tx,
         done_rx,
         sent_hits: HashSet::new(),
         dl_sig: HashMap::new(),
+        dl_sent_at: HashMap::new(),
         last_poll: Instant::now() - POLL,
         running: true,
     };
@@ -110,8 +120,14 @@ fn main() {
             break;
         }
         helper.poll();
+        if helper.queue_dirty {
+            helper.save_queue();
+        }
         helper.flush();
         helper.wait();
+    }
+    if helper.queue_dirty {
+        helper.save_queue();
     }
     // Dropping the client disconnects the server session cleanly.
     helper.client = None;
@@ -137,17 +153,89 @@ fn app_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn queue_path() -> Option<PathBuf> {
+    Some(app_dir()?.join("queue.tsv"))
+}
+
+/// The unfinished transfer queue survives a helper crash or app restart.
+/// The first line names its account; each following line is one file.
+fn encode_queue(owner: &str, wanted: &[Wanted]) -> String {
+    let mut out = format!("owner\t{}\n", proto::esc(owner));
+    for w in wanted {
+        out.push_str(&format!(
+            "file\t{}\t{}\t{}\t{}\n",
+            proto::esc(&w.user),
+            proto::esc(&w.path),
+            w.size,
+            proto::esc(&w.dir.to_string_lossy())
+        ));
+    }
+    out
+}
+
+fn decode_queue(text: &str) -> (String, Vec<Wanted>) {
+    let mut owner = String::new();
+    let mut wanted = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["owner", value] => owner = proto::unesc(value),
+            ["file", user, path, size, dir] if wanted.len() < MAX_QUEUE_FILES => {
+                let Ok(size) = size.parse::<u64>() else {
+                    continue;
+                };
+                if user.is_empty() || path.is_empty() {
+                    continue;
+                }
+                wanted.push(Wanted {
+                    user: proto::unesc(user),
+                    path: proto::unesc(path),
+                    size,
+                    dir: PathBuf::from(proto::unesc(dir)),
+                });
+            }
+            _ => {}
+        }
+    }
+    (owner, wanted)
+}
+
+/// Reads the saved queue, with the target map rebuilt from each row.
+fn load_queue() -> (String, Vec<Wanted>, HashMap<(String, String), PathBuf>) {
+    let text = queue_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let (owner, wanted) = decode_queue(&text);
+    let targets = wanted
+        .iter()
+        .map(|w| ((w.user.clone(), w.path.clone()), w.dir.clone()))
+        .collect();
+    (owner, wanted, targets)
+}
+
+/// Keeps one old log beside a log that grew past 2 MB.
+fn rotate_log(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 2 * 1024 * 1024
+    {
+        let old = path.with_extension("log.1");
+        let _ = std::fs::rename(path, old);
+    }
+}
+
 /// The library's own log, in the app's data folder, so `report` and
 /// `session_loss` are not lost with the journal.
 fn init_logging() {
     let Some(dir) = app_dir() else {
         return;
     };
+    let library_log = dir.join("library.log");
+    rotate_log(&library_log);
     // SAFETY: main has not started a thread yet; these are read once by the
     // library's logger on its first use.
     unsafe {
         if env::var_os("LOG_FILE").is_none() {
-            env::set_var("LOG_FILE", dir.join("library.log"));
+            env::set_var("LOG_FILE", library_log);
         }
         if env::var_os("LOG_LEVEL").is_none() && env::var_os("RUST_LOG").is_none() {
             env::set_var("LOG_LEVEL", "info");
@@ -162,11 +250,7 @@ fn log_event(msg: &str) {
         return;
     };
     let path = dir.join("helper.log");
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() > 2 * 1024 * 1024
-    {
-        let _ = std::fs::rename(&path, dir.join("helper.log.1"));
-    }
+    rotate_log(&path);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -249,6 +333,9 @@ struct Helper {
     /// Downloads to put back after a reconnect. The library's rows die with
     /// its client; these do not.
     wanted: Vec<Wanted>,
+    /// The account the saved queue belongs to.
+    queue_owner: String,
+    queue_dirty: bool,
     /// Where a file went, even after its transfer left `wanted`: a retry
     /// from the app should land in the same folder again.
     targets: HashMap<(String, String), PathBuf>,
@@ -260,6 +347,7 @@ struct Helper {
     reconnect_at: Option<Instant>,
     reconnect_tries: u32,
     last_ping: Instant,
+    ping_soon: bool,
     search: Option<SearchRun>,
     /// A search asked for while another was still winding down.
     pending: Option<String>,
@@ -267,6 +355,7 @@ struct Helper {
     done_rx: Receiver<(String, Option<String>)>,
     sent_hits: HashSet<(String, String, u64)>,
     dl_sig: HashMap<u32, String>,
+    dl_sent_at: HashMap<u32, Instant>,
     last_poll: Instant,
     running: bool,
 }
@@ -306,18 +395,38 @@ impl Helper {
         {
             w.size = size;
             w.dir = dir;
+            self.queue_dirty = true;
             return;
         }
-        self.wanted.push(Wanted {
-            user: user.to_string(),
-            path: path.to_string(),
-            size,
-            dir,
-        });
+        if self.wanted.len() < MAX_QUEUE_FILES {
+            self.wanted.push(Wanted {
+                user: user.to_string(),
+                path: path.to_string(),
+                size,
+                dir,
+            });
+            self.queue_dirty = true;
+        }
     }
 
     fn forget_wanted(&mut self, user: &str, path: &str) {
+        let before = self.wanted.len();
         self.wanted.retain(|w| !(w.user == user && w.path == path));
+        if self.wanted.len() != before {
+            self.queue_dirty = true;
+        }
+    }
+
+    fn save_queue(&mut self) {
+        self.queue_dirty = false;
+        let Some(path) = queue_path() else {
+            return;
+        };
+        let tmp = path.with_extension("tmp");
+        let text = encode_queue(&self.queue_owner, &self.wanted);
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     fn requeue_wanted(&mut self) {
@@ -390,6 +499,7 @@ impl Helper {
                     s.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            "reconnect_now" => self.nudge(),
             "download" => {
                 let user = m.get(1).map(|s| proto::unesc(s)).unwrap_or_default();
                 let path = m.get(2).map(|s| proto::unesc(s)).unwrap_or_default();
@@ -440,8 +550,36 @@ impl Helper {
         self.start_login_inner(user, pass, false);
     }
 
+    fn nudge(&mut self) {
+        self.ping_soon = true;
+        if self.client.is_none()
+            && self.login_rx.is_none()
+            && self.auto_reconnect
+            && !self.login_user.is_empty()
+            && !self.login_pass.is_empty()
+        {
+            self.reconnect_tries = 0;
+            self.reconnect_at = Some(Instant::now());
+            log_event("network changed; reconnect now");
+        }
+    }
+
     fn start_login_inner(&mut self, user: String, pass: String, reconnect: bool) {
         self.reset_session();
+        if !reconnect
+            && !self.queue_owner.is_empty()
+            && self.queue_owner != user
+            && (!self.login_user.is_empty() || !self.wanted.is_empty())
+        {
+            // Another account must not inherit the previous account's queue.
+            self.wanted.clear();
+            self.targets.clear();
+            self.queue_dirty = true;
+        }
+        if (!reconnect || self.queue_owner.is_empty()) && self.queue_owner != user {
+            self.queue_owner = user.clone();
+            self.queue_dirty = true;
+        }
         self.login_user = user.clone();
         self.login_pass = pass;
         self.login_is_reconnect = reconnect;
@@ -449,7 +587,11 @@ impl Helper {
         self.reconnect_at = None;
         self.reconnect_tries = 0;
         log_event(&format!("login start user={} reconnect={reconnect}", user));
-        self.send(&["dls_clear"]);
+        if !reconnect {
+            // A reconnect keeps the app's transfer rows until new tokens
+            // replace them; a fresh login or logout starts from nothing.
+            self.send(&["dls_clear"]);
+        }
         self.send(&[
             "state",
             if reconnect {
@@ -488,7 +630,8 @@ impl Helper {
     }
 
     fn schedule_reconnect(&mut self, reason: &str) {
-        const DELAYS: [u64; 8] = [2, 5, 10, 20, 30, 60, 120, 300];
+        // Cap the wait at a minute so a returning network is noticed quickly.
+        const DELAYS: [u64; 6] = [2, 5, 10, 20, 30, 60];
         let index = (self.reconnect_tries as usize).min(DELAYS.len() - 1);
         let secs = DELAYS[index];
         self.reconnect_tries = self.reconnect_tries.saturating_add(1);
@@ -568,6 +711,8 @@ impl Helper {
         self.reconnect_tries = 0;
         self.login_is_reconnect = false;
         self.wanted.clear();
+        self.queue_owner.clear();
+        self.queue_dirty = true;
         self.targets.clear();
         self.pending_browse = None;
         self.pending_folder = None;
@@ -602,6 +747,7 @@ impl Helper {
         self.folder_cache = None;
         self.sent_hits.clear();
         self.dl_sig.clear();
+        self.dl_sent_at.clear();
         if let Some(client) = self.client.take() {
             // A search thread may still hold the Arc. Let it see the cancel
             // flag and finish, so the old session is gone before a new
@@ -1217,13 +1363,18 @@ impl Helper {
         self.poll_browse();
         self.poll_folder();
         self.poll_downloads(&client);
-        if self.last_ping.elapsed() >= PING {
+        if self.ping_soon || self.last_ping.elapsed() >= PING {
+            self.ping_soon = false;
             self.last_ping = Instant::now();
             match client.ping_server() {
                 Ok(()) => log_event("ping ok"),
                 Err(e) => {
+                    // Do not tear down a live session over one failed send:
+                    // the library reports a real loss through session_loss().
                     log_event(&format!("ping failed: {e}"));
-                    self.session_lost(SessionLoss::Disconnected);
+                    if let Some(loss) = client.session_loss() {
+                        self.session_lost(loss);
+                    }
                 }
             }
         }
@@ -1232,16 +1383,14 @@ impl Helper {
     fn session_lost(&mut self, loss: SessionLoss) {
         let reason = loss.to_string();
         log_event(&format!("session lost: {reason}"));
-        self.send(&["dls_clear"]);
         let displaced = matches!(loss, SessionLoss::Displaced);
-        self.reset_session();
-        if displaced {
-            self.auto_reconnect = false;
-            self.reconnect_at = None;
-            self.send(&["state", "offline", &proto::esc(&reason)]);
-            return;
+        let can_reconnect =
+            !displaced && !self.login_user.is_empty() && !self.login_pass.is_empty();
+        if !can_reconnect {
+            self.send(&["dls_clear"]);
         }
-        if self.login_user.is_empty() || self.login_pass.is_empty() {
+        self.reset_session();
+        if !can_reconnect {
             self.auto_reconnect = false;
             self.reconnect_at = None;
             self.send(&["state", "offline", &proto::esc(&reason)]);
@@ -1265,14 +1414,29 @@ impl Helper {
                 .wanted
                 .iter_mut()
                 .find(|w| w.user == d.username && w.path == d.filename)
+                && w.size != d.size
             {
                 w.size = d.size;
+                self.queue_dirty = true;
             }
             let signature = format!("{state}|{bytes}|{total}|{speed}|{note}");
             if self.dl_sig.get(&d.token) == Some(&signature) {
                 continue;
             }
+            let same_state = self
+                .dl_sig
+                .get(&d.token)
+                .is_some_and(|old| old.split('|').next() == Some(state));
+            let terminal = matches!(state, "done" | "cancelled" | "failed" | "timeout");
+            let due = self
+                .dl_sent_at
+                .get(&d.token)
+                .is_none_or(|at| at.elapsed() >= DL_UPDATE);
+            if same_state && !terminal && !due {
+                continue;
+            }
             self.dl_sig.insert(d.token, signature);
+            self.dl_sent_at.insert(d.token, Instant::now());
             self.send(&[
                 "dl",
                 &d.token.to_string(),
@@ -1293,6 +1457,7 @@ impl Helper {
             .collect();
         for token in gone {
             self.dl_sig.remove(&token);
+            self.dl_sent_at.remove(&token);
             self.send(&["dl_remove", &token.to_string()]);
         }
     }
@@ -1419,6 +1584,46 @@ impl Drop for Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_queue_round_trips_odd_names_and_folders() {
+        let wanted = vec![
+            Wanted {
+                user: "a\tuser".into(),
+                path: "@@abc\\Music\\Song\t100%.flac".into(),
+                size: 48_200_000,
+                dir: PathBuf::from("/home/you/Downloads/Soulseek/Selected Ambient"),
+            },
+            Wanted {
+                user: "other".into(),
+                path: "Music/Thing.mp3".into(),
+                size: 8_900_000,
+                dir: PathBuf::from("/tmp"),
+            },
+        ];
+        let text = encode_queue("me\t100%", &wanted);
+        let (owner, got) = decode_queue(&text);
+        assert_eq!(owner, "me\t100%");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].user, wanted[0].user);
+        assert_eq!(got[0].path, wanted[0].path);
+        assert_eq!((got[0].size, &got[0].dir), (wanted[0].size, &wanted[0].dir));
+        assert_eq!(
+            (got[1].user.as_str(), got[1].path.as_str()),
+            ("other", "Music/Thing.mp3")
+        );
+    }
+
+    #[test]
+    fn a_damaged_queue_line_is_skipped() {
+        let (owner, got) = decode_queue(
+            "owner\tme\nfile\tu\tp\tnotanumber\t/tmp\nfile\t\tp\t1\t/tmp\nfile\tu\tp\t12\t/tmp\n",
+        );
+        assert_eq!(owner, "me");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, "p");
+        assert_eq!(got[0].size, 12);
+    }
 
     #[test]
     fn a_finished_transfer_reads_as_done() {

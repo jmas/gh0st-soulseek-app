@@ -325,14 +325,24 @@ survives the server's own idle check as well as the router's NAT timeout. TCP
 keepalive is set on the server socket too.
 
 If the session is lost anyway, the helper keeps the login and a list of the
-wanted downloads, retries with backoff (2 s up to 5 min), and on success queues
+wanted downloads, retries with backoff (2 s up to 1 min), and on success queues
 the unfinished files again. The library resumes each `.part`, so a transfer
-continues where it stopped. The search results stay on the page across the
-reconnect; only their peers' availability can change. A deliberate logout, a
-different account, or a `Displaced` loss (another client logged in with the
-same name) does not auto-retry.
+continues where it stopped. The search results, open folder and transfer rows
+stay on the page across the reconnect; unfinished rows are replaced in place
+as soon as the helper queues them again, and finished ones remain in the list.
+Only their peers' availability can change. A network change wakes the helper
+at once instead of waiting out the backoff. A deliberate logout, a different
+account, or a `Displaced` loss (another client logged in with the same name)
+does not auto-retry.
 
-The helper writes two logs in the app's data folder:
+The wanted queue is also saved to
+`~/.local/share/cpz-soulseek/queue.tsv`, so if the helper process exits
+unexpectedly the app restarts it (up to three times in a minute) and the
+queue resumes on the next sign-in, even after an app restart. Active progress
+sends and redraws are throttled to once a second per transfer.
+
+The helper writes two logs in the app's data folder, each rotated to one old
+file once it passes 2 MB:
 
 ```text
 ~/.local/share/cpz-soulseek/helper.log    state changes, logins, losses, reconnects

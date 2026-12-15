@@ -17,6 +17,7 @@ use gh0st_app::secret::{Keyring, Lookup};
 use gh0st_app::sidecar::{Env, Sidecar};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const KEY_USER: &str = "soulseek.username";
 const KEY_DIR: &str = "soulseek.download_dir";
@@ -69,7 +70,7 @@ enum Mode {
     Online,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Search,
     Downloads,
@@ -178,6 +179,9 @@ struct App {
     watch: Option<Watch>,
     download_dir: PathBuf,
     pending_cancel: Option<u32>,
+    stopping: bool,
+    helper_restarts: u8,
+    last_helper_exit: Option<Instant>,
 }
 
 impl App {
@@ -215,6 +219,9 @@ impl App {
             watch: None,
             download_dir: PathBuf::new(),
             pending_cancel: None,
+            stopping: false,
+            helper_restarts: 0,
+            last_helper_exit: None,
         }
     }
 
@@ -324,6 +331,17 @@ impl App {
         self.password = std::mem::take(&mut next);
     }
 
+    fn send_session(&mut self) -> bool {
+        let dir = self.download_dir.to_string_lossy().into_owned();
+        let told_dir = self.send(&["dir", &proto::esc(&dir)]);
+        let told_login = self.send(&[
+            "login",
+            &proto::esc(&self.username),
+            &proto::esc(&self.password),
+        ]);
+        told_dir && told_login
+    }
+
     fn connect(&mut self, cx: &mut Cx) {
         if self.username.is_empty() || self.password.is_empty() {
             self.open_login(cx);
@@ -336,16 +354,12 @@ impl App {
         self.error.clear();
         self.mode = Mode::Connecting;
         self.reconnecting = false;
+        self.stopping = false;
+        self.helper_restarts = 0;
+        self.last_helper_exit = None;
         self.view = View::Search;
         self.searching = false;
-        let dir = self.download_dir.to_string_lossy().into_owned();
-        let told_dir = self.send(&["dir", &proto::esc(&dir)]);
-        let told_login = self.send(&[
-            "login",
-            &proto::esc(&self.username),
-            &proto::esc(&self.password),
-        ]);
-        if !told_dir || !told_login {
+        if !self.send_session() {
             self.mode = Mode::Offline;
             self.error = "The network helper is not running".into();
             if let Some(watch) = self.watch.take() {
@@ -849,20 +863,23 @@ impl App {
                 match what.as_str() {
                     "connecting" => {
                         self.mode = Mode::Connecting;
-                        self.reconnecting = false;
+                        // Keep `reconnecting` if an automatic helper restart
+                        // set it; a fresh Connect clears it before sending.
                     }
                     "reconnecting" => {
                         self.mode = Mode::Connecting;
                         self.reconnecting = true;
                         self.searching = false;
                         self.error = detail;
-                        // The old tokens die with the old client. The helper
-                        // queues the wanted files again; new tokens follow.
-                        self.clear_downloads();
-                        self.folder = None;
-                        self.user_page = None;
-                        self.downloads_back = None;
-                        self.view = View::Search;
+                        // Keep the page, search results, folders and transfer
+                        // rows. A request that was in flight will not be
+                        // answered by the old client, so stop its spinner.
+                        if let Some(page) = self.folder.as_mut() {
+                            page.loading = false;
+                        }
+                        if let Some(page) = self.user_page.as_mut() {
+                            page.loading = false;
+                        }
                     }
                     "online" => {
                         let was_reconnecting = self.reconnecting;
@@ -1148,11 +1165,30 @@ impl App {
                 let total: u64 = field(6).parse().unwrap_or(0);
                 let speed: u64 = field(7).parse().unwrap_or(0);
                 let note = proto::unesc(&field(8));
-                let previous = self.downloads.get(&token).map(|d| d.state.clone());
+                let had_token = self.downloads.contains_key(&token);
+                // After a reconnect the helper queues the same file under a
+                // new token. Replace the old row in place rather than adding
+                // a duplicate or dropping the list to empty.
+                let replaced = self
+                    .downloads
+                    .iter()
+                    .find(|(old, d)| **old != token && d.user == user && d.path == path)
+                    .map(|(old, _)| *old);
+                let mut previous = self.downloads.get(&token).map(|d| d.state.clone());
+                let mut slot = None;
+                if let Some(old) = replaced {
+                    if previous.is_none() {
+                        previous = self.downloads.get(&old).map(|d| d.state.clone());
+                    }
+                    self.downloads.remove(&old);
+                    if let Some(pos) = self.order.iter().position(|t| *t == old) {
+                        self.order.remove(pos);
+                        slot = Some(pos);
+                    }
+                }
                 let (tag, tone) = transfer_tag(&state, bytes, total);
                 let label = basename(&path);
                 let meta = transfer_meta(&user, &state, bytes, total, speed, &note);
-                let is_new = previous.is_none();
                 self.downloads.insert(
                     token,
                     DlView {
@@ -1170,8 +1206,13 @@ impl App {
                         note,
                     },
                 );
-                if is_new {
-                    self.order.push(token);
+                if !had_token {
+                    if let Some(pos) = slot {
+                        let pos = pos.min(self.order.len());
+                        self.order.insert(pos, token);
+                    } else {
+                        self.order.push(token);
+                    }
                     self.dl_list.set_len(self.order.len());
                 }
                 self.refresh_download_context();
@@ -1724,27 +1765,84 @@ impl Page for App {
     }
 
     fn exited(&mut self, _: i32, code: Option<i32>, cx: &mut Cx) {
-        if self.side.is_some() {
-            if let Some(watch) = self.watch.take() {
-                cx.unwatch(watch);
+        if self.side.is_none() {
+            return;
+        }
+        if let Some(watch) = self.watch.take() {
+            cx.unwatch(watch);
+        }
+        self.side = None;
+        if self.mode != Mode::Online && self.mode != Mode::Connecting {
+            return;
+        }
+        let reason = match code {
+            Some(code) => format!("Network helper stopped ({code})"),
+            None => "Network helper stopped".into(),
+        };
+        let now = Instant::now();
+        let recent = self
+            .last_helper_exit
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(60));
+        self.helper_restarts = if recent {
+            self.helper_restarts.saturating_add(1)
+        } else {
+            1
+        };
+        self.last_helper_exit = Some(now);
+        let mut detail = reason;
+        if !self.stopping
+            && self.helper_restarts <= 3
+            && !self.username.is_empty()
+            && !self.password.is_empty()
+        {
+            self.error.clear();
+            if self.ensure_helper(cx) && self.send_session() {
+                self.mode = Mode::Connecting;
+                self.reconnecting = true;
+                self.searching = false;
+                self.error = "Network helper restarted".into();
+                if let Some(page) = self.folder.as_mut() {
+                    page.loading = false;
+                }
+                if let Some(page) = self.user_page.as_mut() {
+                    page.loading = false;
+                }
+                cx.redraw();
+                return;
             }
-            self.side = None;
-            if self.mode == Mode::Online || self.mode == Mode::Connecting {
-                self.mode = Mode::Offline;
-                self.folder = None;
-                self.user_page = None;
-                self.downloads_back = None;
-                self.view = View::Search;
-                self.error = match code {
-                    Some(code) => format!("Network helper stopped ({code})"),
-                    None => "Network helper stopped".into(),
-                };
-                cx.toast_tone(Tone::Critical, &self.error);
+            if !self.error.is_empty() {
+                detail = self.error.clone();
             }
+        }
+        self.mode = Mode::Offline;
+        self.folder = None;
+        self.user_page = None;
+        self.downloads_back = None;
+        self.view = View::Search;
+        self.error = detail;
+        if cx.in_front() {
+            cx.toast_tone(Tone::Critical, &self.error);
+        } else {
+            cx.post_with(
+                "session",
+                "Soulseek disconnected",
+                &self.error,
+                Post {
+                    tone: Tone::Warning,
+                    ..Post::default()
+                },
+            );
+        }
+    }
+
+    fn network_changed(&mut self, _: &mut Cx) {
+        if self.mode == Mode::Online || self.mode == Mode::Connecting {
+            self.send(&["reconnect_now"]);
         }
     }
 
     fn stop(&mut self, _: &mut Cx) {
+        self.stopping = true;
         self.send(&["quit"]);
         self.set_password(String::new());
     }
@@ -2480,6 +2578,139 @@ mod tests {
         let (text, results) = probe.borrow().clone();
         assert_eq!(text, "ambient", "online kept the query");
         assert_eq!(results, 2, "online kept the results");
+    }
+
+    type ReconnectState = (usize, Vec<u32>, View, bool);
+
+    /// A view onto the transfer list and page after a reconnect, driven by
+    /// stand-in keys: `w` reconnecting, `y` online, `q` a new dl event.
+    struct ReconnectProbe {
+        demo: Demo,
+        probe: std::rc::Rc<std::cell::RefCell<ReconnectState>>,
+    }
+
+    impl Page for ReconnectProbe {
+        fn title(&self) -> &str {
+            self.demo.title()
+        }
+        fn status(&self) -> Option<(&str, Tone)> {
+            self.demo.status()
+        }
+        fn bars(&self) -> Bars {
+            self.demo.bars()
+        }
+        fn typing(&self) -> bool {
+            self.demo.typing()
+        }
+        fn draw(&self, ui: &mut Ui) {
+            self.demo.draw(ui)
+        }
+        fn commands(&self, c: &mut Commands) {
+            self.demo.commands(c)
+        }
+        fn command(&mut self, id: u32, step: Step, cx: &mut Cx) {
+            self.demo.command(id, step, cx);
+        }
+        fn key(&mut self, key: Key, cx: &mut Cx) {
+            match key {
+                Key::Char('w') => {
+                    let _ = self.demo.0.handle(
+                        vec![
+                            "state".into(),
+                            "reconnecting".into(),
+                            "connection dropped; retrying in 2s".into(),
+                        ],
+                        cx,
+                    );
+                }
+                Key::Char('y') => {
+                    let _ = self
+                        .demo
+                        .0
+                        .handle(vec!["state".into(), "online".into(), "testuser".into()], cx);
+                }
+                Key::Char('q') => {
+                    let _ = self.demo.0.handle(
+                        vec![
+                            "dl".into(),
+                            "8".into(),
+                            "Aphex Twin".into(),
+                            "@@abc\\Music\\Xtal.flac".into(),
+                            "active".into(),
+                            "22000000".into(),
+                            "48200000".into(),
+                            "0".into(),
+                            "".into(),
+                        ],
+                        cx,
+                    );
+                }
+                _ => self.demo.key(key, cx),
+            }
+            let loading = self.demo.0.folder.as_ref().is_some_and(|page| page.loading);
+            *self.probe.borrow_mut() = (
+                self.demo.0.downloads.len(),
+                self.demo.0.order.clone(),
+                self.demo.0.view,
+                loading,
+            );
+        }
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_transfer_rows_and_replaces_them_in_place() {
+        let probe = std::rc::Rc::new(std::cell::RefCell::new((
+            0,
+            Vec::new(),
+            View::Search,
+            false,
+        )));
+        let mut d = Driver::new(ReconnectProbe {
+            demo: Demo(online_downloads()),
+            probe: probe.clone(),
+        });
+        d.keys("w");
+        let (count, order, view, _) = probe.borrow().clone();
+        assert_eq!(count, 1, "reconnecting kept the transfer row");
+        assert_eq!(order, vec![7]);
+        assert_eq!(view, View::Downloads, "reconnecting kept the page");
+
+        d.keys("y");
+        let (count, order, view, _) = probe.borrow().clone();
+        assert_eq!(count, 1);
+        assert_eq!(order, vec![7]);
+        assert_eq!(view, View::Downloads);
+
+        d.keys("q");
+        let (count, order, view, _) = probe.borrow().clone();
+        assert_eq!(count, 1, "new token replaced the old row");
+        assert_eq!(order, vec![8], "the row kept its place");
+        assert_eq!(view, View::Downloads);
+    }
+
+    #[test]
+    fn a_reconnect_keeps_an_open_folder_and_stops_its_spinner() {
+        let probe = std::rc::Rc::new(std::cell::RefCell::new((
+            0,
+            Vec::new(),
+            View::Search,
+            false,
+        )));
+        let mut app = online_folder();
+        if let Some(page) = app.folder.as_mut() {
+            page.loading = true;
+        }
+        let mut d = Driver::new(ReconnectProbe {
+            demo: Demo(app),
+            probe: probe.clone(),
+        });
+        d.keys("w");
+        let (_, _, view, loading) = probe.borrow().clone();
+        assert_eq!(view, View::Folder, "reconnecting kept the folder page");
+        assert!(
+            !loading,
+            "a folder request from the old client stopped loading"
+        );
     }
 
     #[test]

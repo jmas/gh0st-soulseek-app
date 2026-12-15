@@ -26,6 +26,7 @@ events: the app never polls it with a request. The app's messages are commands.
 | `folder <user> <dir>` | read one folder and stream its files |
 | `download_dir <user> <dir>` | queue every direct file in one folder, into that folder's own local subfolder |
 | `dir <path>` | set and create the download folder |
+| `reconnect_now` | the network changed: probe the session or retry now instead of waiting for the backoff |
 | `quit` | disconnect and exit |
 
 `<user>`, `<path>` and `<query>` are escaped. The password is escaped too and
@@ -54,7 +55,7 @@ server takes its time, and `cancel_login` drops the client that was trying.
 | `folder <user> <dir> error <reason>` | the folder could not be read |
 | `dl <token> <user> <path> <state> <bytes> <total> <speed> <note>` | a transfer was added or changed |
 | `dl_remove <token>` | a transfer left the library's list |
-| `dls_clear` | forget the whole transfer list (login, logout, session loss) |
+| `dls_clear` | forget the whole transfer list (fresh login, logout, session loss without reconnect) |
 | `log <text>` | one line for the user, shown as a toast |
 
 Transfer states are `queued`, `active`, `paused`, `done`, `cancelled`,
@@ -74,7 +75,14 @@ straight into the download folder as before.
 The helper drops a `hit` for a query that is not the current one, and keeps a
 set of `(user, path, size)` so a later poll of the same result set sends
 nothing twice. Events queue in the helper and flush as the socket has room, so
-a fast search does not lose results when the app is busy drawing.
+a fast search does not lose results when the app is busy drawing. Active
+transfer progress is throttled to one `dl` update per second per token; state
+changes and terminal states are sent at once.
+
+The wanted queue is saved to `~/.local/share/cpz-soulseek/queue.tsv` (owner
+account and unfinished files with their target folders) and restored when the
+helper starts, so a helper crash or app restart resumes the transfers on the
+next sign-in. A deliberate logout or a different account clears it.
 
 ## Adding a command
 

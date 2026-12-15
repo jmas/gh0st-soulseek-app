@@ -13,7 +13,8 @@ publish = false
 cpz-soulseek-proto = { path = "proto" }
 gh0st-app = { git = "https://github.com/therezor/CardPuterZeroOS", branch = "sdk-v1" }
 # The library crate of https://github.com/michel/soulseek-rs.
-soulseek-rs-lib = "21"
+# v22 queues writes instead of dropping the session on a transient EAGAIN.
+soulseek-rs-lib = "22"
 libc = "0.2"
 
 # Gh0st's own profile: small code, one unit, no symbols, for a 512 MB device.

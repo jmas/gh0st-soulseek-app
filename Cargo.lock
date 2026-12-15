@@ -143,7 +143,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 [[package]]
 name = "gh0st-app"
 version = "1.0.0"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#d8f06ccfc1223f70be5a7fae4afc84fcd21551c3"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
 dependencies = [
  "gh0st-core",
  "gh0st-dbus",
@@ -153,24 +153,24 @@ dependencies = [
 
 [[package]]
 name = "gh0st-core"
-version = "0.6.0"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#d8f06ccfc1223f70be5a7fae4afc84fcd21551c3"
+version = "0.7.1"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "gh0st-dbus"
-version = "0.6.0"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#d8f06ccfc1223f70be5a7fae4afc84fcd21551c3"
+version = "0.7.1"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "gh0st-ui"
-version = "0.6.0"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#d8f06ccfc1223f70be5a7fae4afc84fcd21551c3"
+version = "0.7.1"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
 dependencies = [
  "ab_glyph",
  "libc",
@@ -329,9 +329,9 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "soulseek-rs-lib"
-version = "21.0.0"
+version = "22.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1466724cfc911d928476ebcf0116319e02762b97ed0526f5691bc13a6ac79d7"
+checksum = "e627dfe233b346bc3c829ee896e9f768c11461ada6c79f0ccf01e26e6923168b"
 dependencies = [
  "libc",
 ]
