@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ab_glyph"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -38,9 +38,9 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base64"
@@ -143,7 +143,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 [[package]]
 name = "gh0st-app"
 version = "1.0.0"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#8e5f043e84b17b750606b9b434546901fdc075d0"
 dependencies = [
  "gh0st-core",
  "gh0st-dbus",
@@ -153,24 +153,24 @@ dependencies = [
 
 [[package]]
 name = "gh0st-core"
-version = "0.7.1"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
+version = "0.7.2"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#8e5f043e84b17b750606b9b434546901fdc075d0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "gh0st-dbus"
-version = "0.7.1"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
+version = "0.7.2"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#8e5f043e84b17b750606b9b434546901fdc075d0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "gh0st-ui"
-version = "0.7.1"
-source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#7c848f586df5f3fee87c8674f5f3a85508b30bc0"
+version = "0.7.2"
+source = "git+https://github.com/therezor/CardPuterZeroOS?branch=sdk-v1#8e5f043e84b17b750606b9b434546901fdc075d0"
 dependencies = [
  "ab_glyph",
  "libc",
@@ -198,9 +198,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "log"
@@ -239,9 +239,9 @@ dependencies = [
 
 [[package]]
 name = "owned_ttf_parser"
-version = "0.25.1"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
 ]
@@ -317,15 +317,15 @@ dependencies = [
 
 [[package]]
 name = "siphasher"
-version = "1.0.4"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "soulseek-rs-lib"
@@ -417,6 +417,6 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
